@@ -4,16 +4,25 @@ An I2P-first, general-purpose federated IRC server in Rust with integrated servi
 
 ## Current status
 
-Early development workspace containing two transport-independent, dependency-free foundations:
+Early development workspace:
 
-- `i2pr-ircd-wire`: bounded IRC client framing and parsing, an ordinary message encoder, and a guest-mode registration state machine with explicit external nickname admission.
-- `ircd-network`: offline node-role, peer-link and single-authority ownership models with bounded state and request-verifier interfaces.
+- `i2pr-ircd-wire`: bounded IRC framing and parsing, ordinary message encoding, and guest-mode registration.
+- `i2pr-ircd-server`: experimental standalone IPv4-loopback guest listener with bounded admission, deadlines, and exclusive nickname ownership.
+- `ircd-network`: offline node-role, peer-link and single-authority ownership models.
 
-Both crates forbid unsafe Rust. Neither is a deployable daemon. No client socket, I2P stream, TLS listener, account authentication, persistent store, channel service, federation wire protocol or live interoperability is implemented yet.
+All crates forbid unsafe Rust. No I2P stream, TLS listener, account authentication, persistent store, chat/channel routing, services daemon, federation wire protocol or live interoperability is implemented yet. Do not expose the experimental listener through an external tunnel.
 
-## Build and test
+## Run locally
 
 Rust 1.89 or newer:
+
+```sh
+cargo run --locked -p i2pr-ircd-server -- 6667
+```
+
+Connect a local IRC client to `127.0.0.1:6667` without a password or SASL. CAP negotiation, guest registration, PING/PONG and QUIT are supported. Other registered commands currently receive an unknown-command reply. No messages are routed between users.
+
+## Build and test
 
 ```sh
 cargo test --workspace --locked
@@ -23,6 +32,7 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 ## Documentation
 
 - [Client wire and registration](docs/client-wire.md)
+- [Standalone listener](docs/standalone-listener.md)
 - [Node roles and service authority](docs/network-authority.md)
 
 Apache-2.0; see [LICENSE](LICENSE).
