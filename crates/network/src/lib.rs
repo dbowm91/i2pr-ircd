@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub mod hostserv;
+
 const MAX_NODES: usize = 64;
 const MAX_CLAIMS: usize = 4096;
 const MAX_ACTORS: usize = 4096;
@@ -465,6 +467,7 @@ pub struct Authority<V: RequestVerifier> {
     limits: Limits,
     owners: BTreeMap<Resource, PrincipalId>,
     seen: BTreeMap<(NodeId, PrincipalId), u64>,
+    hostserv: Option<hostserv::HostServ>,
 }
 
 impl<V: RequestVerifier> Authority<V> {
@@ -483,6 +486,7 @@ impl<V: RequestVerifier> Authority<V> {
             limits,
             owners: BTreeMap::new(),
             seen: BTreeMap::new(),
+            hostserv: None,
         })
     }
 
@@ -520,15 +524,7 @@ impl<V: RequestVerifier> Authority<V> {
             return Err(Reject::Unverified);
         }
 
-        let actor = (request.origin, request.principal);
-        if let Some(previous) = self.seen.get(&actor) {
-            if request.sequence <= *previous {
-                return Err(Reject::Replay);
-            }
-        } else if self.seen.len() >= self.limits.actors {
-            return Err(Reject::Capacity);
-        }
-        self.seen.insert(actor, request.sequence);
+        self.record_sequence(request.origin, request.principal, request.sequence)?;
 
         match &request.operation {
             Operation::Claim(resource) => match self.owner(resource) {
@@ -545,9 +541,30 @@ impl<V: RequestVerifier> Authority<V> {
                     return Err(Reject::NotOwner);
                 }
                 self.owners.remove(resource);
+                if let Some(hostserv) = &mut self.hostserv {
+                    hostserv.remove_nick(resource);
+                }
                 Ok(Outcome::Released)
             }
         }
+    }
+
+    fn record_sequence(
+        &mut self,
+        origin: NodeId,
+        principal: PrincipalId,
+        sequence: u64,
+    ) -> Result<(), Reject> {
+        let actor = (origin, principal);
+        if let Some(previous) = self.seen.get(&actor) {
+            if sequence <= *previous {
+                return Err(Reject::Replay);
+            }
+        } else if self.seen.len() >= self.limits.actors {
+            return Err(Reject::Capacity);
+        }
+        self.seen.insert(actor, sequence);
+        Ok(())
     }
 
     fn authorize_path(&self, route: Route, origin: NodeId) -> Result<Path, Reject> {
