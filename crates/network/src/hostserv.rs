@@ -44,7 +44,9 @@ impl Vhost {
             label.is_empty()
                 || label.starts_with('-')
                 || label.ends_with('-')
-                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         }) {
             return Err(InvalidVhost);
         }
@@ -226,26 +228,41 @@ impl HostServ {
                         Err(HostReject::Conflict)
                     };
                 }
-                let count = self.destinations.get(&request.destination).copied().unwrap_or(0);
-                if self.hosts.len() >= self.limits.hosts || count >= self.limits.hosts_per_destination {
+                let count = self
+                    .destinations
+                    .get(&request.destination)
+                    .copied()
+                    .unwrap_or(0);
+                if self.hosts.len() >= self.limits.hosts
+                    || count >= self.limits.hosts_per_destination
+                {
                     return Err(HostReject::Quota);
                 }
-                self.hosts.insert(host.clone(), HostRecord {
-                    destination: request.destination,
-                    principal: request.principal,
-                    nicks: 0,
-                });
+                self.hosts.insert(
+                    host.clone(),
+                    HostRecord {
+                        destination: request.destination,
+                        principal: request.principal,
+                        nicks: 0,
+                    },
+                );
                 self.destinations.insert(request.destination, count + 1);
                 Ok(HostOutcome::Registered)
             }
             HostOperation::Unregister(host) => {
-                let record = self.hosts.get(host).filter(|record| Self::owns(record, request))
+                let record = self
+                    .hosts
+                    .get(host)
+                    .filter(|record| Self::owns(record, request))
                     .ok_or(HostReject::NotAuthorized)?;
                 if record.nicks != 0 {
                     return Err(HostReject::AttachedNicks);
                 }
                 self.hosts.remove(host);
-                let count = self.destinations.get_mut(&request.destination).expect("host destination");
+                let count = self
+                    .destinations
+                    .get_mut(&request.destination)
+                    .expect("host destination");
                 *count -= 1;
                 if *count == 0 {
                     self.destinations.remove(&request.destination);
@@ -254,7 +271,10 @@ impl HostServ {
             }
             HostOperation::Attach { host, nick } => {
                 Self::authorize_nick(owners, request, nick)?;
-                let record = self.hosts.get_mut(host).filter(|record| Self::owns(record, request))
+                let record = self
+                    .hosts
+                    .get_mut(host)
+                    .filter(|record| Self::owns(record, request))
                     .ok_or(HostReject::NotAuthorized)?;
                 if let Some(current) = self.nick_hosts.get(nick) {
                     return if current == host {
@@ -274,7 +294,10 @@ impl HostServ {
             }
             HostOperation::Detach { host, nick } => {
                 Self::authorize_nick(owners, request, nick)?;
-                if self.hosts.get(host).is_none_or(|record| !Self::owns(record, request))
+                if self
+                    .hosts
+                    .get(host)
+                    .is_none_or(|record| !Self::owns(record, request))
                     || self.nick_hosts.get(nick) != Some(host)
                 {
                     return Err(HostReject::NotAuthorized);
@@ -337,7 +360,9 @@ impl<V: RequestVerifier + HostRequestVerifier> Authority<V> {
         account_proof: &V::AccountProof,
         destination_proof: &V::DestinationProof,
     ) -> Result<HostOutcome, HostReject> {
-        let path = self.authorize_path(route, request.origin).map_err(HostReject::Authority)?;
+        let path = self
+            .authorize_path(route, request.origin)
+            .map_err(HostReject::Authority)?;
         if request.epoch != self.links.epoch {
             return Err(HostReject::Authority(Reject::WrongEpoch));
         }
@@ -348,14 +373,19 @@ impl<V: RequestVerifier + HostRequestVerifier> Authority<V> {
             return Err(HostReject::Unavailable);
         }
         if !self.verifier.verify_account(path, request, account_proof)
-            || !self.verifier.verify_destination(path, request, destination_proof)
+            || !self
+                .verifier
+                .verify_destination(path, request, destination_proof)
         {
             return Err(HostReject::Authority(Reject::Unverified));
         }
 
         self.record_sequence(request.origin, request.principal, request.sequence)
             .map_err(HostReject::Authority)?;
-        self.hostserv.as_mut().ok_or(HostReject::Unavailable)?.apply(&self.owners, request)
+        self.hostserv
+            .as_mut()
+            .ok_or(HostReject::Unavailable)?
+            .apply(&self.owners, request)
     }
 
     pub fn presentation_vhost(
@@ -371,6 +401,8 @@ impl<V: RequestVerifier + HostRequestVerifier> Authority<V> {
         {
             return None;
         }
-        self.hostserv.as_ref()?.presentation(&request.nick, request.principal, request.destination)
+        self.hostserv
+            .as_ref()?
+            .presentation(&request.nick, request.principal, request.destination)
     }
 }
