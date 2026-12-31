@@ -16,7 +16,10 @@ fn ordinary_lines_preserve_parameter_bytes_and_spaces() {
     let message = parse_line(input, Direction::Client).unwrap().unwrap();
     assert!(message.is_command(b"PRIVMSG"));
     assert_eq!(message.command(), b"privmsg");
-    assert_eq!(message.params(), &[b"#chat".as_slice(), b"two spaces  and \xff"]);
+    assert_eq!(
+        message.params(),
+        &[b"#chat".as_slice(), b"two spaces  and \xff"]
+    );
     assert!(message.prefix().is_none());
     assert!(parse_line(b"\r\n", Direction::Client).unwrap().is_none());
 
@@ -71,7 +74,10 @@ fn tags_have_separate_client_and_server_limits() {
     line.extend(command_line_at_limit());
     assert_eq!(line.len(), MAX_CLIENT_LINE_BYTES);
     let message = parse_line(&line, Direction::Client).unwrap().unwrap();
-    assert_eq!(message.tag(b"key").unwrap().escaped_value().unwrap().len(), 4090);
+    assert_eq!(
+        message.tag(b"key").unwrap().escaped_value().unwrap().len(),
+        4090
+    );
 
     let mut too_many_tags = prefix;
     too_many_tags.insert(4095, b'x');
@@ -100,15 +106,53 @@ fn tags_are_opaque_case_sensitive_and_duplicate_keys_are_last_wins() {
     let bytes = b"@x=one;X=other;x=last;empty=;missing;weird?key=v;invalid=\xff;esc=a\\:b\\sc\\\\d\\re\\nf\\q\\ PING test\r\n";
     let message = parse_line(bytes, Direction::Client).unwrap().unwrap();
 
-    assert_eq!(message.tag(b"x").unwrap().decoded_value().unwrap().as_deref(), Some("last"));
-    assert_eq!(message.tag(b"X").unwrap().decoded_value().unwrap().as_deref(), Some("other"));
-    assert_eq!(message.tags().count(), 7);
-    assert_eq!(message.tag(b"empty").unwrap().decoded_value().unwrap(), None);
-    assert_eq!(message.tag(b"missing").unwrap().decoded_value().unwrap(), None);
-    assert_eq!(message.tag(b"weird?key").unwrap().decoded_value().unwrap().as_deref(), Some("v"));
-    assert_eq!(message.tag(b"invalid").unwrap().decoded_value(), Err(WireError::InvalidTagValue));
     assert_eq!(
-        message.tag(b"esc").unwrap().decoded_value().unwrap().as_deref(),
+        message
+            .tag(b"x")
+            .unwrap()
+            .decoded_value()
+            .unwrap()
+            .as_deref(),
+        Some("last")
+    );
+    assert_eq!(
+        message
+            .tag(b"X")
+            .unwrap()
+            .decoded_value()
+            .unwrap()
+            .as_deref(),
+        Some("other")
+    );
+    assert_eq!(message.tags().count(), 7);
+    assert_eq!(
+        message.tag(b"empty").unwrap().decoded_value().unwrap(),
+        None
+    );
+    assert_eq!(
+        message.tag(b"missing").unwrap().decoded_value().unwrap(),
+        None
+    );
+    assert_eq!(
+        message
+            .tag(b"weird?key")
+            .unwrap()
+            .decoded_value()
+            .unwrap()
+            .as_deref(),
+        Some("v")
+    );
+    assert_eq!(
+        message.tag(b"invalid").unwrap().decoded_value(),
+        Err(WireError::InvalidTagValue)
+    );
+    assert_eq!(
+        message
+            .tag(b"esc")
+            .unwrap()
+            .decoded_value()
+            .unwrap()
+            .as_deref(),
         Some("a;b c\\d\re\nfq")
     );
 }
@@ -164,9 +208,15 @@ fn encoder_round_trips_parameters_without_wire_injection() {
         &[b"#chat", b":hello  there \xff"],
     )
     .unwrap();
-    assert_eq!(line.as_slice(), b":nick!user@hidden PRIVMSG #chat ::hello  there \xff\r\n");
+    assert_eq!(
+        line.as_slice(),
+        b":nick!user@hidden PRIVMSG #chat ::hello  there \xff\r\n"
+    );
     let message = parse_line(&line, Direction::Server).unwrap().unwrap();
-    assert_eq!(message.params(), &[b"#chat".as_slice(), b":hello  there \xff"]);
+    assert_eq!(
+        message.params(),
+        &[b"#chat".as_slice(), b":hello  there \xff"]
+    );
     assert_eq!(
         encode_server_line(Some(b"bad host"), b"PING", &[b"x"]),
         Err(WireError::InvalidPrefix)
@@ -195,7 +245,14 @@ fn framer_yields_each_complete_frame_across_single_byte_chunks() {
         }
         assert!(framer.buffered_len() <= MAX_CLIENT_LINE_BYTES);
     }
-    assert_eq!(lines, vec![b"PING one\r\n".to_vec(), b"\r\n".to_vec(), b"PING two\r\n".to_vec()]);
+    assert_eq!(
+        lines,
+        vec![
+            b"PING one\r\n".to_vec(),
+            b"\r\n".to_vec(),
+            b"PING two\r\n".to_vec()
+        ]
+    );
     assert_eq!(framer.buffered_len(), 0);
 }
 

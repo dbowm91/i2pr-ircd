@@ -156,25 +156,64 @@ fn link_tokens_are_bound_to_peer_transport_direction_and_generation() {
 #[test]
 fn alternate_hub_keeps_authoritative_ownership_after_link_outages() {
     let mut service = service(Limits::default());
-    let a = service.connect_peer(node(2), Direction::Outbound, pin(2)).unwrap();
-    let b = service.connect_peer(node(3), Direction::Outbound, pin(3)).unwrap();
-    let direct = service.connect_peer(node(4), Direction::Outbound, pin(4)).unwrap();
+    let a = service
+        .connect_peer(node(2), Direction::Outbound, pin(2))
+        .unwrap();
+    let b = service
+        .connect_peer(node(3), Direction::Outbound, pin(3))
+        .unwrap();
+    let direct = service
+        .connect_peer(node(4), Direction::Outbound, pin(4))
+        .unwrap();
     let nick = Resource::nickname("Alice").unwrap();
     let channel = Resource::channel("#Room").unwrap();
     let first = request(4, 8, 1, Operation::Claim(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(direct), Path::Peer(node(4)), &first), Ok(Outcome::Claimed));
+    assert_eq!(
+        apply(
+            &mut service,
+            Route::Link(direct),
+            Path::Peer(node(4)),
+            &first
+        ),
+        Ok(Outcome::Claimed)
+    );
     service.disconnect_peer(direct).unwrap();
     let next = request(4, 8, 2, Operation::Claim(channel.clone()));
-    assert_eq!(apply(&mut service, Route::Link(direct), Path::Peer(node(4)), &next), Err(Reject::InvalidRoute));
+    assert_eq!(
+        apply(
+            &mut service,
+            Route::Link(direct),
+            Path::Peer(node(4)),
+            &next
+        ),
+        Err(Reject::InvalidRoute)
+    );
     assert_eq!(service.owner(&nick), Some(principal(8)));
-    assert_eq!(apply(&mut service, Route::Link(a), Path::Peer(node(2)), &next), Ok(Outcome::Claimed));
+    assert_eq!(
+        apply(&mut service, Route::Link(a), Path::Peer(node(2)), &next),
+        Ok(Outcome::Claimed)
+    );
     service.disconnect_peer(a).unwrap();
     let same = request(4, 8, 3, Operation::Claim(channel.clone()));
-    assert_eq!(apply(&mut service, Route::Link(a), Path::Peer(node(2)), &same), Err(Reject::InvalidRoute));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &same), Ok(Outcome::AlreadyOwned));
+    assert_eq!(
+        apply(&mut service, Route::Link(a), Path::Peer(node(2)), &same),
+        Err(Reject::InvalidRoute)
+    );
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &same),
+        Ok(Outcome::AlreadyOwned)
+    );
 
-    let conflict = request(5, 9, 1, Operation::Claim(Resource::nickname("ALICE").unwrap()));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &conflict), Err(Reject::Owned));
+    let conflict = request(
+        5,
+        9,
+        1,
+        Operation::Claim(Resource::nickname("ALICE").unwrap()),
+    );
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &conflict),
+        Err(Reject::Owned)
+    );
     service.disconnect_peer(b).unwrap();
     assert_eq!(service.owner(&nick), Some(principal(8)));
     assert_eq!(service.owner(&channel), Some(principal(8)));
@@ -188,60 +227,111 @@ fn edge_cannot_construct_authority_or_claim_origin_of_another_edge() {
         Err(ConfigError::InvalidAuthority)
     ));
     let mut service = service(Limits::default());
-    let edge = service.connect_peer(node(4), Direction::Outbound, pin(4)).unwrap();
+    let edge = service
+        .connect_peer(node(4), Direction::Outbound, pin(4))
+        .unwrap();
     let nick = Resource::nickname("alice").unwrap();
     let spoof = request(5, 8, 1, Operation::Claim(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(edge), Path::Peer(node(4)), &spoof), Err(Reject::InvalidRoute));
-    assert_eq!(apply(&mut service, Route::Local, Path::Local, &spoof), Err(Reject::InvalidRoute));
+    assert_eq!(
+        apply(&mut service, Route::Link(edge), Path::Peer(node(4)), &spoof),
+        Err(Reject::InvalidRoute)
+    );
+    assert_eq!(
+        apply(&mut service, Route::Local, Path::Local, &spoof),
+        Err(Reject::InvalidRoute)
+    );
     assert_eq!(service.owner(&nick), None);
 }
 
 #[test]
 fn hub_relay_requires_independent_verifier_and_bound_payload() {
     let mut service = service(Limits::default());
-    let hub = service.connect_peer(node(2), Direction::Outbound, pin(2)).unwrap();
+    let hub = service
+        .connect_peer(node(2), Direction::Outbound, pin(2))
+        .unwrap();
     let nick = Resource::nickname("alice").unwrap();
     let original = request(4, 8, 1, Operation::Claim(nick.clone()));
     let proof = (Path::Peer(node(2)), original.clone());
     let mut tampered = original.clone();
     tampered.principal = principal(9);
-    assert_eq!(service.apply(Route::Link(hub), &tampered, &proof), Err(Reject::Unverified));
+    assert_eq!(
+        service.apply(Route::Link(hub), &tampered, &proof),
+        Err(Reject::Unverified)
+    );
     tampered = original.clone();
     tampered.operation = Operation::Release(nick.clone());
-    assert_eq!(service.apply(Route::Link(hub), &tampered, &proof), Err(Reject::Unverified));
+    assert_eq!(
+        service.apply(Route::Link(hub), &tampered, &proof),
+        Err(Reject::Unverified)
+    );
     assert_eq!(service.owner(&nick), None);
-    assert_eq!(service.apply(Route::Link(hub), &original, &proof), Ok(Outcome::Claimed));
+    assert_eq!(
+        service.apply(Route::Link(hub), &original, &proof),
+        Ok(Outcome::Claimed)
+    );
 }
 
 #[test]
 fn replay_watermark_survives_path_change_and_business_rejection() {
     let mut service = service(Limits::new(1, 3).unwrap());
-    let a = service.connect_peer(node(2), Direction::Outbound, pin(2)).unwrap();
-    let b = service.connect_peer(node(3), Direction::Outbound, pin(3)).unwrap();
+    let a = service
+        .connect_peer(node(2), Direction::Outbound, pin(2))
+        .unwrap();
+    let b = service
+        .connect_peer(node(3), Direction::Outbound, pin(3))
+        .unwrap();
     let nick = Resource::nickname("alice").unwrap();
     let claim = request(4, 8, 1, Operation::Claim(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(a), Path::Peer(node(2)), &claim), Ok(Outcome::Claimed));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &claim), Err(Reject::Replay));
+    assert_eq!(
+        apply(&mut service, Route::Link(a), Path::Peer(node(2)), &claim),
+        Ok(Outcome::Claimed)
+    );
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &claim),
+        Err(Reject::Replay)
+    );
     let mut wrong = request(4, 8, 2, Operation::Release(nick.clone()));
     wrong.epoch = epoch(6);
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &wrong), Err(Reject::WrongEpoch));
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &wrong),
+        Err(Reject::WrongEpoch)
+    );
     wrong.epoch = epoch(7);
     wrong.sequence = 0;
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &wrong), Err(Reject::InvalidSequence));
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &wrong),
+        Err(Reject::InvalidSequence)
+    );
 
     let unauthorized = request(5, 9, 1, Operation::Release(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &unauthorized), Err(Reject::NotOwner));
+    assert_eq!(
+        apply(
+            &mut service,
+            Route::Link(b),
+            Path::Peer(node(3)),
+            &unauthorized
+        ),
+        Err(Reject::NotOwner)
+    );
     let release = request(4, 8, 2, Operation::Release(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &release), Ok(Outcome::Released));
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &release),
+        Ok(Outcome::Released)
+    );
     let expired = request(5, 9, 1, Operation::Claim(nick.clone()));
-    assert_eq!(apply(&mut service, Route::Link(b), Path::Peer(node(3)), &expired), Err(Reject::Replay));
+    assert_eq!(
+        apply(&mut service, Route::Link(b), Path::Peer(node(3)), &expired),
+        Err(Reject::Replay)
+    );
     assert_eq!(service.owner(&nick), None);
 }
 
 #[test]
 fn capacity_refuses_new_state_without_evicting_authority_or_replay_history() {
     let mut service = service(Limits::new(1, 1).unwrap());
-    let hub = service.connect_peer(node(2), Direction::Outbound, pin(2)).unwrap();
+    let hub = service
+        .connect_peer(node(2), Direction::Outbound, pin(2))
+        .unwrap();
     let origin = Route::Link(hub);
     let path = Path::Peer(node(2));
     let nick = Resource::nickname("alice").unwrap();
@@ -249,31 +339,44 @@ fn capacity_refuses_new_state_without_evicting_authority_or_replay_history() {
     let first = request(4, 8, 1, Operation::Claim(nick.clone()));
     let full = request(4, 8, 2, Operation::Claim(channel.clone()));
     let unknown = request(5, 9, 1, Operation::Claim(channel.clone()));
-    assert_eq!(apply(&mut service, origin, path, &first), Ok(Outcome::Claimed));
-    assert_eq!(apply(&mut service, origin, path, &full), Err(Reject::Capacity));
-    assert_eq!(apply(&mut service, origin, path, &unknown), Err(Reject::Capacity));
+    assert_eq!(
+        apply(&mut service, origin, path, &first),
+        Ok(Outcome::Claimed)
+    );
+    assert_eq!(
+        apply(&mut service, origin, path, &full),
+        Err(Reject::Capacity)
+    );
+    assert_eq!(
+        apply(&mut service, origin, path, &unknown),
+        Err(Reject::Capacity)
+    );
     assert_eq!(service.owner(&nick), Some(principal(8)));
     assert_eq!(service.owner(&channel), None);
-    assert_eq!(apply(&mut service, origin, path, &full), Err(Reject::Replay));
-    assert_eq!(apply(&mut service, origin, path, &first), Err(Reject::Replay));
+    assert_eq!(
+        apply(&mut service, origin, path, &full),
+        Err(Reject::Replay)
+    );
+    assert_eq!(
+        apply(&mut service, origin, path, &first),
+        Err(Reject::Replay)
+    );
 }
 
 #[test]
 fn standalone_authority_uses_same_validation_without_links() {
-    let config = NetworkConfig::new(
-        node(1),
-        node(1),
-        &[(node(1), Role::Standalone)],
-        &[],
-    )
-    .unwrap();
-    let mut authority = Authority::new(config, epoch(7), Limits::default(), FixtureVerifier).unwrap();
+    let config = NetworkConfig::new(node(1), node(1), &[(node(1), Role::Standalone)], &[]).unwrap();
+    let mut authority =
+        Authority::new(config, epoch(7), Limits::default(), FixtureVerifier).unwrap();
     let nick = Resource::nickname("Alice").unwrap();
     assert_eq!(nick.canonical(), "alice");
     assert!(Resource::nickname("alice[").is_err());
     assert!(Resource::channel("#").is_err());
     assert!(Resource::channel("room").is_err());
     let claim = request(1, 8, 1, Operation::Claim(nick.clone()));
-    assert_eq!(apply(&mut authority, Route::Local, Path::Local, &claim), Ok(Outcome::Claimed));
+    assert_eq!(
+        apply(&mut authority, Route::Local, Path::Local, &claim),
+        Ok(Outcome::Claimed)
+    );
     assert_eq!(authority.owner(&nick), Some(principal(8)));
 }

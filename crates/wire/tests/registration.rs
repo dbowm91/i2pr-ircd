@@ -18,7 +18,10 @@ fn intent(action: Action) -> Registration {
 #[test]
 fn legacy_registration_requires_explicit_external_acceptance() {
     let mut session = Session::new();
-    assert!(matches!(step(&mut session, b"NICK Alice\r\n"), Action::None));
+    assert!(matches!(
+        step(&mut session, b"NICK Alice\r\n"),
+        Action::None
+    ));
     let registration = intent(step(
         &mut session,
         b"USER username host.example legacy-host :A realname\r\n",
@@ -54,7 +57,10 @@ fn cap_ls_and_req_suspend_guest_registration_until_end() {
         Action::Reply(Reply::CapLs)
     ));
     assert_eq!(
-        Reply::CapLs.encode("chat.example", None).unwrap().as_slice(),
+        Reply::CapLs
+            .encode("chat.example", None)
+            .unwrap()
+            .as_slice(),
         b":chat.example CAP * LS :\r\n"
     );
     assert!(matches!(
@@ -65,14 +71,16 @@ fn cap_ls_and_req_suspend_guest_registration_until_end() {
         step(&mut session, b"USER u 0 * :real name\r\n"),
         Action::None
     ));
-    let Action::Reply(reply @ Reply::CapNak(_)) = step(
-        &mut session,
-        b"CAP REQ :sasl message-tags\r\n",
-    ) else {
+    let Action::Reply(reply @ Reply::CapNak(_)) =
+        step(&mut session, b"CAP REQ :sasl message-tags\r\n")
+    else {
         panic!("expected CAP NAK");
     };
     assert_eq!(
-        reply.encode("chat.example", session.nickname()).unwrap().as_slice(),
+        reply
+            .encode("chat.example", session.nickname())
+            .unwrap()
+            .as_slice(),
         b":chat.example CAP Alice NAK :sasl message-tags\r\n"
     );
     let registration = intent(step(&mut session, b"CAP END\r\n"));
@@ -84,10 +92,7 @@ fn cap_ls_and_req_suspend_guest_registration_until_end() {
         step(&mut session, b"CAP LIST\r\n"),
         Action::Reply(Reply::CapList)
     ));
-    assert!(matches!(
-        step(&mut session, b"CAP END\r\n"),
-        Action::None
-    ));
+    assert!(matches!(step(&mut session, b"CAP END\r\n"), Action::None));
 }
 
 #[test]
@@ -168,8 +173,7 @@ fn changed_nickname_fences_stale_acceptance_and_rejection_allows_retry() {
 #[test]
 fn invalid_nick_and_username_fail_without_echoing_raw_input() {
     let mut session = Session::new();
-    let Action::Reply(reply @ Reply::ErroneousNickname) =
-        step(&mut session, b"NICK 2invalid\r\n")
+    let Action::Reply(reply @ Reply::ErroneousNickname) = step(&mut session, b"NICK 2invalid\r\n")
     else {
         panic!("expected bad nick");
     };
@@ -227,10 +231,7 @@ fn quit_or_unsupported_credentials_close_and_fence_pending_attempts() {
             session.resolve_registration(registration.attempt(), true),
             Err(RegistrationError::StaleAttempt)
         ));
-        assert!(matches!(
-            step(&mut session, b"PING q\r\n"),
-            Action::Close
-        ));
+        assert!(matches!(step(&mut session, b"PING q\r\n"), Action::Close));
     }
 }
 
@@ -248,7 +249,10 @@ fn oversized_pong_is_never_truncated_or_rendered_as_multiple_frames() {
         Err(WireError::TooLong)
     );
     assert_eq!(
-        Reply::InputTooLong.encode("logical.example", None).unwrap().as_slice(),
+        Reply::InputTooLong
+            .encode("logical.example", None)
+            .unwrap()
+            .as_slice(),
         b":logical.example 417 * :Input line was too long\r\n"
     );
 }

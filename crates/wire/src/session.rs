@@ -16,25 +16,26 @@ fn valid_nick(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= MAX_NICK
         && nick_start(bytes[0])
-        && bytes[1..].iter().copied().all(|byte| {
-            nick_start(byte) || byte.is_ascii_digit() || byte == b'-'
-        })
+        && bytes[1..]
+            .iter()
+            .copied()
+            .all(|byte| nick_start(byte) || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn valid_username(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= MAX_USERNAME
-        && bytes.iter().all(|&byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-        })
+        && bytes
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn valid_server_name(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 63
-        && bytes.iter().all(|&byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
-        })
+        && bytes
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
 }
 
 struct User {
@@ -98,9 +99,7 @@ impl Reply {
             Self::Pong(token) => encode_server_line(None, b"PONG", &[server, token]),
             Self::CapLs => encode_server_line(Some(server), b"CAP", &[nick, b"LS", b""]),
             Self::CapList => encode_server_line(Some(server), b"CAP", &[nick, b"LIST", b""]),
-            Self::CapNak(caps) => {
-                encode_server_line(Some(server), b"CAP", &[nick, b"NAK", caps])
-            }
+            Self::CapNak(caps) => encode_server_line(Some(server), b"CAP", &[nick, b"NAK", caps]),
             Self::InvalidCap => encode_server_line(
                 Some(server),
                 b"410",
@@ -355,7 +354,9 @@ impl Session {
             let Some(nickname) = self.nickname.take() else {
                 return Err(RegistrationError::StaleAttempt);
             };
-            Ok(RegistrationOutcome::Rejected(Reply::NicknameInUse(nickname)))
+            Ok(RegistrationOutcome::Rejected(Reply::NicknameInUse(
+                nickname,
+            )))
         }
     }
 

@@ -199,7 +199,10 @@ fn trim_spaces(mut bytes: &[u8]) -> &[u8] {
 }
 
 fn take_word(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let end = bytes.iter().position(|&byte| byte == b' ').unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b' ')
+        .unwrap_or(bytes.len());
     (&bytes[..end], &bytes[end..])
 }
 
@@ -317,7 +320,10 @@ pub fn encode_server_line(
 ) -> Result<Vec<u8>, WireError> {
     if command.len() > MAX_LINE_BYTES
         || prefix.is_some_and(|value| value.len() > MAX_LINE_BYTES)
-        || params.iter().take(16).any(|value| value.len() > MAX_LINE_BYTES)
+        || params
+            .iter()
+            .take(16)
+            .any(|value| value.len() > MAX_LINE_BYTES)
     {
         return Err(WireError::TooLong);
     }

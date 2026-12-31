@@ -553,15 +553,11 @@ impl<V: RequestVerifier> Authority<V> {
     fn authorize_path(&self, route: Route, origin: NodeId) -> Result<Path, Reject> {
         let config = &self.links.config;
         match route {
-            Route::Local
-                if config.local_role() == Role::Standalone && origin == config.local =>
-            {
+            Route::Local if config.local_role() == Role::Standalone && origin == config.local => {
                 Ok(Path::Local)
             }
             Route::Link(token) if config.role(origin) == Some(Role::Edge) => {
-                self.links
-                    .check(token)
-                    .map_err(|_| Reject::InvalidRoute)?;
+                self.links.check(token).map_err(|_| Reject::InvalidRoute)?;
                 match config.role(token.peer) {
                     Some(Role::Hub) => Ok(Path::Peer(token.peer)),
                     Some(Role::Edge) if token.peer == origin => Ok(Path::Peer(token.peer)),
