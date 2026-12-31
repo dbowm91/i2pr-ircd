@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "i2pr-ircd-server"
+version = "0.1.0"
+dependencies = [
+ "i2pr-ircd-wire",
+]
+
+[[package]]
 name = "i2pr-ircd-wire"
 version = "0.1.0"
 
