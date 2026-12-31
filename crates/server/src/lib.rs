@@ -239,7 +239,10 @@ fn drain(
             Ok(line) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "output drain deadline"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "output drain deadline",
+                    ));
                 }
                 send(stream, &line, remaining, stop)?;
             }
@@ -398,12 +401,8 @@ fn serve(
                     send(&mut stream, &bytes, limits.write_timeout, &stop)?;
                 }
                 Action::Register(request) => {
-                    let reservation = NickLease::acquire(
-                        &pool,
-                        request.nickname(),
-                        out.clone(),
-                        closed.clone(),
-                    )?;
+                    let reservation =
+                        NickLease::acquire(&pool, request.nickname(), out.clone(), closed.clone())?;
                     match session
                         .resolve_registration(request.attempt(), reservation.is_some())
                         .map_err(|_| io::Error::other("stale registration"))?
@@ -421,7 +420,9 @@ fn serve(
                     }
                 }
                 Action::Dispatch => {
-                    let owner = lease.as_ref().ok_or_else(|| io::Error::other("missing nickname ownership"))?;
+                    let owner = lease
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("missing nickname ownership"))?;
                     if owner.dispatch(&message)? {
                         drain(&mut stream, &received, limits, &stop, &closed)?;
                         continue;

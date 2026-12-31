@@ -308,7 +308,10 @@ fn idle_timeout_releases_registered_nickname() {
 }
 
 fn joined(client: &mut BufReader<TcpStream>, nick: &str, channel: &str) {
-    assert_eq!(line(client), format!(":{nick}!guest@irc.local JOIN {channel}\r\n"));
+    assert_eq!(
+        line(client),
+        format!(":{nick}!guest@irc.local JOIN {channel}\r\n")
+    );
     assert!(line(client).starts_with(&format!(":irc.local 331 {nick} {channel} ")));
     assert!(line(client).starts_with(&format!(":irc.local 353 {nick} = {channel} ")));
     assert!(line(client).starts_with(&format!(":irc.local 366 {nick} {channel} ")));
@@ -333,31 +336,52 @@ fn registered_guests_exchange_direct_and_channel_messages_without_cross_channel_
     joined(&mut c, "Gamma", "#Other");
 
     send(&mut a, b"PRIVMSG #sHARED :hello channel\r\n");
-    assert_eq!(line(&mut b), ":Alpha!guest@irc.local PRIVMSG #Shared :hello channel\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":Alpha!guest@irc.local PRIVMSG #Shared :hello channel\r\n"
+    );
     send(&mut a, b"PING noecho\r\n");
     assert_eq!(line(&mut a), "PONG irc.local noecho\r\n");
     send(&mut c, b"PING isolated\r\n");
     assert_eq!(line(&mut c), "PONG irc.local isolated\r\n");
 
     send(&mut b, b"NOTICE alpha :direct notice\r\n");
-    assert_eq!(line(&mut a), ":Beta!guest@irc.local NOTICE Alpha :direct notice\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Beta!guest@irc.local NOTICE Alpha :direct notice\r\n"
+    );
     send(&mut a, b"PRIVMSG beta :direct message\r\n");
-    assert_eq!(line(&mut b), ":Alpha!guest@irc.local PRIVMSG Beta :direct message\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":Alpha!guest@irc.local PRIVMSG Beta :direct message\r\n"
+    );
     send(&mut a, b"NOTICE #Shared :channel notice\r\n");
-    assert_eq!(line(&mut b), ":Alpha!guest@irc.local NOTICE #Shared :channel notice\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":Alpha!guest@irc.local NOTICE #Shared :channel notice\r\n"
+    );
 
     send(&mut c, b"PRIVMSG #Shared :not a member\r\nPART #Shared\r\nPRIVMSG Missing x\r\nPRIVMSG\r\nPRIVMSG Alpha\r\n");
     for code in ["404", "442", "401", "411", "412"] {
         assert!(line(&mut c).starts_with(&format!(":irc.local {code} Gamma ")));
     }
-    send(&mut c, b"NOTICE Missing :silent\r\nNOTICE #Shared :silent\r\nPING silent\r\n");
+    send(
+        &mut c,
+        b"NOTICE Missing :silent\r\nNOTICE #Shared :silent\r\nPING silent\r\n",
+    );
     assert_eq!(line(&mut c), "PONG irc.local silent\r\n");
     send(&mut b, b"PING noleak\r\n");
     assert_eq!(line(&mut b), "PONG irc.local noleak\r\n");
 
     send(&mut b, b"PART #shared :leaving now\r\n");
-    assert_eq!(line(&mut a), ":Beta!guest@irc.local PART #Shared :leaving now\r\n");
-    assert_eq!(line(&mut b), ":Beta!guest@irc.local PART #Shared :leaving now\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Beta!guest@irc.local PART #Shared :leaving now\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":Beta!guest@irc.local PART #Shared :leaving now\r\n"
+    );
     send(&mut a, b"PRIVMSG #Shared :left member\r\nPING done\r\n");
     assert_eq!(line(&mut a), "PONG irc.local done\r\n");
     send(&mut b, b"PING parted\r\n");
@@ -366,7 +390,10 @@ fn registered_guests_exchange_direct_and_channel_messages_without_cross_channel_
     joined(&mut b, "Beta", "#Shared");
     assert_eq!(line(&mut a), ":Beta!guest@irc.local JOIN #Shared\r\n");
     send(&mut b, b"QUIT :secret reason\r\n");
-    assert_eq!(line(&mut a), ":Beta!guest@irc.local QUIT :Client disconnected\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Beta!guest@irc.local QUIT :Client disconnected\r\n"
+    );
     closed(&mut b);
     let mut replacement = connect(server.local_addr());
     register(&mut replacement, "Beta");
