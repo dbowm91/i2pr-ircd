@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub mod hostserv;
+pub mod i2p;
 
 const MAX_NODES: usize = 64;
 const MAX_CLAIMS: usize = 4096;
