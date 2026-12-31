@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 
 fn connect(addr: SocketAddr) -> BufReader<TcpStream> {
     let stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     BufReader::new(stream)
 }
 
@@ -25,22 +29,38 @@ fn line(client: &mut BufReader<TcpStream>) -> String {
 fn welcomed(client: &mut BufReader<TcpStream>, name: &str) {
     for code in ["001", "002", "003", "004", "005", "422"] {
         let reply = line(client);
-        assert!(reply.starts_with(&format!(":irc.local {code} {name} ")), "{reply}");
-        for private in ["127.0.0.1", "localhost", "secret-realname", "secret-user", "i2pr-ircd"] {
+        assert!(
+            reply.starts_with(&format!(":irc.local {code} {name} ")),
+            "{reply}"
+        );
+        for private in [
+            "127.0.0.1",
+            "localhost",
+            "secret-realname",
+            "secret-user",
+            "i2pr-ircd",
+        ] {
             assert!(!reply.contains(private), "{reply}");
         }
     }
 }
 
 fn register(client: &mut BufReader<TcpStream>, nick: &str) {
-    send(client, format!("NICK {nick}\r\nUSER secret-user 0 * :secret-realname\r\n").as_bytes());
+    send(
+        client,
+        format!("NICK {nick}\r\nUSER secret-user 0 * :secret-realname\r\n").as_bytes(),
+    );
 }
 
 fn closed(client: &mut BufReader<TcpStream>) {
     let result = client.read(&mut [0u8; 1]);
     match result {
         Ok(0) => {}
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
         other => panic!("expected closed connection: {other:?}"),
     }
 }
@@ -51,13 +71,19 @@ fn split_and_coalesced_registration_with_cap() {
     assert!(server.local_addr().ip().is_loopback());
     let mut client = connect(server.local_addr());
     send(&mut client, b"CAP LS 302\r");
-    send(&mut client, b"\nNICK Guest\r\nUSER secret-user 0 * :secret-realname\r\nPING :guard\r\n");
+    send(
+        &mut client,
+        b"\nNICK Guest\r\nUSER secret-user 0 * :secret-realname\r\nPING :guard\r\n",
+    );
     assert_eq!(line(&mut client), ":irc.local CAP * LS :\r\n");
     assert_eq!(line(&mut client), "PONG irc.local guard\r\n");
     send(&mut client, b"CAP END\r\nPING :after\r\nWHOIS Guest\r\n");
     welcomed(&mut client, "Guest");
     assert_eq!(line(&mut client), "PONG irc.local after\r\n");
-    assert_eq!(line(&mut client), ":irc.local 421 Guest WHOIS :Unknown command\r\n");
+    assert_eq!(
+        line(&mut client),
+        ":irc.local 421 Guest WHOIS :Unknown command\r\n"
+    );
     send(&mut client, b"QUIT :bye\r\n");
     closed(&mut client);
     server.shutdown().unwrap();
@@ -120,10 +146,14 @@ fn invalid_input_and_credentials_fail_closed() {
 
 #[test]
 fn registration_deadline_cannot_be_extended_by_valid_ping() {
-    let server = Server::bind(0, Limits {
-        registration_timeout: Duration::from_secs(1),
-        ..Limits::default()
-    }).unwrap();
+    let server = Server::bind(
+        0,
+        Limits {
+            registration_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
     let mut client = connect(server.local_addr());
     send(&mut client, b"CAP LS\r\nPING first\r\n");
     assert!(line(&mut client).contains("CAP * LS"));
@@ -137,10 +167,14 @@ fn registration_deadline_cannot_be_extended_by_valid_ping() {
 
 #[test]
 fn partial_frame_deadline_cleans_registered_nickname() {
-    let server = Server::bind(0, Limits {
-        frame_timeout: Duration::from_secs(1),
-        ..Limits::default()
-    }).unwrap();
+    let server = Server::bind(
+        0,
+        Limits {
+            frame_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
     let mut client = connect(server.local_addr());
     register(&mut client, "Retry");
     welcomed(&mut client, "Retry");
@@ -156,7 +190,14 @@ fn partial_frame_deadline_cleans_registered_nickname() {
 
 #[test]
 fn capacity_rejects_and_recovers_on_disconnect() {
-    let server = Server::bind(0, Limits { max_clients: 1, ..Limits::default() }).unwrap();
+    let server = Server::bind(
+        0,
+        Limits {
+            max_clients: 1,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
     let mut first = connect(server.local_addr());
     register(&mut first, "First");
     welcomed(&mut first, "First");
@@ -166,7 +207,9 @@ fn capacity_rejects_and_recovers_on_disconnect() {
     let due = Instant::now() + Duration::from_secs(3);
     loop {
         let mut replacement = connect(server.local_addr());
-        let _ = replacement.get_mut().write_all(b"NICK Next\r\nUSER u 0 * :x\r\n");
+        let _ = replacement
+            .get_mut()
+            .write_all(b"NICK Next\r\nUSER u 0 * :x\r\n");
         let mut reply = String::new();
         if replacement.read_line(&mut reply).is_ok_and(|size| size > 0) {
             assert!(reply.starts_with(":irc.local 001 Next "));
@@ -180,8 +223,26 @@ fn capacity_rejects_and_recovers_on_disconnect() {
 
 #[test]
 fn shutdown_interrupts_idle_clients_and_rejects_invalid_limits() {
-    assert!(Server::bind(0, Limits { max_clients: 0, ..Limits::default() }).is_err());
-    assert!(Server::bind(0, Limits { frame_timeout: Duration::ZERO, ..Limits::default() }).is_err());
+    assert!(
+        Server::bind(
+            0,
+            Limits {
+                max_clients: 0,
+                ..Limits::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        Server::bind(
+            0,
+            Limits {
+                frame_timeout: Duration::ZERO,
+                ..Limits::default()
+            }
+        )
+        .is_err()
+    );
     assert!(IngressMetadata::default().verified_peer().is_none());
     let server = Server::bind(0, Limits::default()).unwrap();
     let mut client = connect(server.local_addr());
@@ -202,14 +263,22 @@ fn foreground_cli_serves_loopback_clients() {
             let _ = self.0.wait();
         }
     }
-    let mut child = Process(Command::new(env!("CARGO_BIN_EXE_i2pr-ircd"))
-        .arg("0")
-        .stdout(Stdio::piped())
-        .spawn().unwrap());
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_i2pr-ircd"))
+            .arg("0")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut output = BufReader::new(child.0.stdout.take().unwrap());
     let mut ready = String::new();
     output.read_line(&mut ready).unwrap();
-    let addr: SocketAddr = ready.trim().strip_prefix("Listening on ").unwrap().parse().unwrap();
+    let addr: SocketAddr = ready
+        .trim()
+        .strip_prefix("Listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(addr.ip().is_loopback());
     let mut client = connect(addr);
     register(&mut client, "Cli");
@@ -220,10 +289,14 @@ fn foreground_cli_serves_loopback_clients() {
 
 #[test]
 fn idle_timeout_releases_registered_nickname() {
-    let server = Server::bind(0, Limits {
-        idle_timeout: Duration::from_secs(1),
-        ..Limits::default()
-    }).unwrap();
+    let server = Server::bind(
+        0,
+        Limits {
+            idle_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
     let mut client = connect(server.local_addr());
     register(&mut client, "Idle");
     welcomed(&mut client, "Idle");

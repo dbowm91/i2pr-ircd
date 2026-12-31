@@ -66,7 +66,10 @@ impl Limits {
             || !valid(self.idle_timeout)
             || !valid(self.write_timeout)
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid limits"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid limits",
+            ));
         }
         Ok(self)
     }
@@ -111,7 +114,9 @@ impl Server {
     fn stop_and_join(&mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| io::Error::other("listener failed"))?
+            worker
+                .join()
+                .map_err(|_| io::Error::other("listener failed"))?
         } else {
             Ok(())
         }
@@ -149,9 +154,20 @@ fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> 
                 let accepted = Instant::now();
                 let pool = nicks.clone();
                 let halt = stop.clone();
-                if let Ok(worker) = thread::Builder::new().name("irc-client".into()).spawn(move || {
-                    let _ = serve(stream, IngressMetadata::default(), limits, pool, halt, accepted);
-                }) {
+                if let Ok(worker) =
+                    thread::Builder::new()
+                        .name("irc-client".into())
+                        .spawn(move || {
+                            let _ = serve(
+                                stream,
+                                IngressMetadata::default(),
+                                limits,
+                                pool,
+                                halt,
+                                accepted,
+                            );
+                        })
+                {
                     workers.push(worker);
                 }
             }
@@ -190,7 +206,11 @@ struct NickLease {
 impl NickLease {
     fn acquire(pool: &NickPool, nick: &str) -> io::Result<Option<Self>> {
         let key = fold_nick(nick);
-        if !pool.lock().map_err(|_| io::Error::other("nick state unavailable"))?.insert(key.clone()) {
+        if !pool
+            .lock()
+            .map_err(|_| io::Error::other("nick state unavailable"))?
+            .insert(key.clone())
+        {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -208,7 +228,12 @@ impl Drop for NickLease {
     }
 }
 
-fn send(stream: &mut TcpStream, bytes: &[u8], limit: Duration, stop: &AtomicBool) -> io::Result<()> {
+fn send(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    limit: Duration,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let deadline = Instant::now() + limit;
     let mut remaining = bytes;
     while !remaining.is_empty() {
@@ -228,23 +253,72 @@ fn send(stream: &mut TcpStream, bytes: &[u8], limit: Duration, stop: &AtomicBool
 }
 
 fn retryable(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
 }
 
-fn numeric(stream: &mut TcpStream, code: &[u8], args: &[&[u8]], limits: Limits, stop: &AtomicBool) -> io::Result<()> {
+fn numeric(
+    stream: &mut TcpStream,
+    code: &[u8],
+    args: &[&[u8]],
+    limits: Limits,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let bytes = encode_server_line(Some(SERVER.as_bytes()), code, args)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid output"))?;
     send(stream, &bytes, limits.write_timeout, stop)
 }
 
-fn welcome(stream: &mut TcpStream, nickname: &str, limits: Limits, stop: &AtomicBool) -> io::Result<()> {
+fn welcome(
+    stream: &mut TcpStream,
+    nickname: &str,
+    limits: Limits,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let nick = nickname.as_bytes();
     numeric(stream, b"001", &[nick, b"Welcome to IRC"], limits, stop)?;
-    numeric(stream, b"002", &[nick, b"Your host is irc.local"], limits, stop)?;
-    numeric(stream, b"003", &[nick, b"This service is ready"], limits, stop)?;
-    numeric(stream, b"004", &[nick, SERVER.as_bytes(), b"IRC", b"-", b"-"], limits, stop)?;
-    numeric(stream, b"005", &[nick, b"CASEMAPPING=rfc1459", b"NICKLEN=30", b"are supported"], limits, stop)?;
-    numeric(stream, b"422", &[nick, b"MOTD file is missing"], limits, stop)
+    numeric(
+        stream,
+        b"002",
+        &[nick, b"Your host is irc.local"],
+        limits,
+        stop,
+    )?;
+    numeric(
+        stream,
+        b"003",
+        &[nick, b"This service is ready"],
+        limits,
+        stop,
+    )?;
+    numeric(
+        stream,
+        b"004",
+        &[nick, SERVER.as_bytes(), b"IRC", b"-", b"-"],
+        limits,
+        stop,
+    )?;
+    numeric(
+        stream,
+        b"005",
+        &[
+            nick,
+            b"CASEMAPPING=rfc1459",
+            b"NICKLEN=30",
+            b"are supported",
+        ],
+        limits,
+        stop,
+    )?;
+    numeric(
+        stream,
+        b"422",
+        &[nick, b"MOTD file is missing"],
+        limits,
+        stop,
+    )
 }
 
 fn serve(
@@ -314,13 +388,15 @@ fn serve(
                 Action::None => {}
                 Action::Close => return Ok(()),
                 Action::Reply(reply) => {
-                    let bytes = reply.encode(SERVER, session.nickname())
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid output"))?;
+                    let bytes = reply.encode(SERVER, session.nickname()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid output")
+                    })?;
                     send(&mut stream, &bytes, limits.write_timeout, &stop)?;
                 }
                 Action::Register(request) => {
                     let reservation = NickLease::acquire(&pool, request.nickname())?;
-                    match session.resolve_registration(request.attempt(), reservation.is_some())
+                    match session
+                        .resolve_registration(request.attempt(), reservation.is_some())
                         .map_err(|_| io::Error::other("stale registration"))?
                     {
                         RegistrationOutcome::Accepted => {
@@ -328,8 +404,9 @@ fn serve(
                             welcome(&mut stream, request.nickname(), limits, &stop)?;
                         }
                         RegistrationOutcome::Rejected(reply) => {
-                            let bytes = reply.encode(SERVER, session.nickname())
-                                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid output"))?;
+                            let bytes = reply.encode(SERVER, session.nickname()).map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidData, "invalid output")
+                            })?;
                             send(&mut stream, &bytes, limits.write_timeout, &stop)?;
                         }
                     }
@@ -338,7 +415,13 @@ fn serve(
                     let nick = session.nickname().unwrap_or("*").as_bytes();
                     let command = message.command();
                     if command.len() <= 64 {
-                        numeric(&mut stream, b"421", &[nick, command, b"Unknown command"], limits, &stop)?;
+                        numeric(
+                            &mut stream,
+                            b"421",
+                            &[nick, command, b"Unknown command"],
+                            limits,
+                            &stop,
+                        )?;
                     } else {
                         return Ok(());
                     }
