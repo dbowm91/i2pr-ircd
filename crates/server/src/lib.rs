@@ -3,10 +3,13 @@
 use i2pr_ircd_wire::{
     Action, Direction, Framer, RegistrationOutcome, Session, encode_server_line, parse_line,
 };
-use std::collections::BTreeSet;
+mod chat;
+
+use chat::{ChatPool, ChatState, NickLease, QUEUE_CAPACITY};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -130,7 +133,7 @@ impl Drop for Server {
 }
 
 fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> io::Result<()> {
-    let nicks = Arc::new(Mutex::new(BTreeSet::new()));
+    let nicks = Arc::new(Mutex::new(ChatState::default()));
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(limits.max_clients);
     let outcome = loop {
         if stop.load(Ordering::Acquire) {
@@ -184,8 +187,6 @@ fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> 
     outcome
 }
 
-type NickPool = Arc<Mutex<BTreeSet<String>>>;
-
 fn fold_nick(nick: &str) -> String {
     nick.bytes()
         .map(|byte| match byte {
@@ -196,36 +197,6 @@ fn fold_nick(nick: &str) -> String {
             other => char::from(other.to_ascii_lowercase()),
         })
         .collect()
-}
-
-struct NickLease {
-    pool: NickPool,
-    key: String,
-}
-
-impl NickLease {
-    fn acquire(pool: &NickPool, nick: &str) -> io::Result<Option<Self>> {
-        let key = fold_nick(nick);
-        if !pool
-            .lock()
-            .map_err(|_| io::Error::other("nick state unavailable"))?
-            .insert(key.clone())
-        {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            pool: pool.clone(),
-            key,
-        }))
-    }
-}
-
-impl Drop for NickLease {
-    fn drop(&mut self) {
-        if let Ok(mut pool) = self.pool.lock() {
-            pool.remove(&self.key);
-        }
-    }
 }
 
 fn send(
@@ -247,6 +218,32 @@ fn send(
             Ok(size) => remaining = &remaining[size..],
             Err(error) if retryable(&error) => continue,
             Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn drain(
+    stream: &mut TcpStream,
+    received: &Receiver<Vec<u8>>,
+    limits: Limits,
+    stop: &AtomicBool,
+    closed: &AtomicBool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + limits.write_timeout;
+    for _ in 0..QUEUE_CAPACITY {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        match received.try_recv() {
+            Ok(line) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "output drain deadline"));
+                }
+                send(stream, &line, remaining, stop)?;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
     }
     Ok(())
@@ -325,7 +322,7 @@ fn serve(
     mut stream: TcpStream,
     _ingress: IngressMetadata,
     limits: Limits,
-    pool: NickPool,
+    pool: ChatPool,
     stop: Arc<AtomicBool>,
     accepted: Instant,
 ) -> io::Result<()> {
@@ -334,11 +331,17 @@ fn serve(
     let mut session = Session::new();
     let mut framer = Framer::new(Direction::Client);
     let mut lease: Option<NickLease> = None;
+    let (out, received) = sync_channel(QUEUE_CAPACITY);
+    let closed = Arc::new(AtomicBool::new(false));
     let mut input = [0u8; 4096];
     let mut last_read = accepted;
     let registration_deadline = accepted + limits.registration_timeout;
     let mut frame_start: Option<Instant> = None;
     loop {
+        drain(&mut stream, &received, limits, &stop, &closed)?;
+        if closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let now = Instant::now();
         let mut deadline = last_read + limits.idle_timeout;
         if !session.is_registered() {
@@ -364,7 +367,8 @@ fn serve(
         }
         for &byte in &input[..count] {
             let now = Instant::now();
-            if stop.load(Ordering::Acquire)
+            if closed.load(Ordering::Acquire)
+                || stop.load(Ordering::Acquire)
                 || (!session.is_registered() && now >= registration_deadline)
                 || frame_start.is_some_and(|start| now >= start + limits.frame_timeout)
             {
@@ -394,7 +398,12 @@ fn serve(
                     send(&mut stream, &bytes, limits.write_timeout, &stop)?;
                 }
                 Action::Register(request) => {
-                    let reservation = NickLease::acquire(&pool, request.nickname())?;
+                    let reservation = NickLease::acquire(
+                        &pool,
+                        request.nickname(),
+                        out.clone(),
+                        closed.clone(),
+                    )?;
                     match session
                         .resolve_registration(request.attempt(), reservation.is_some())
                         .map_err(|_| io::Error::other("stale registration"))?
@@ -412,6 +421,11 @@ fn serve(
                     }
                 }
                 Action::Dispatch => {
+                    let owner = lease.as_ref().ok_or_else(|| io::Error::other("missing nickname ownership"))?;
+                    if owner.dispatch(&message)? {
+                        drain(&mut stream, &received, limits, &stop, &closed)?;
+                        continue;
+                    }
                     let nick = session.nickname().unwrap_or("*").as_bytes();
                     let command = message.command();
                     if command.len() <= 64 {
@@ -427,6 +441,7 @@ fn serve(
                     }
                 }
             }
+            drain(&mut stream, &received, limits, &stop, &closed)?;
             if session.is_registered() && lease.is_none() {
                 return Err(io::Error::other("missing nickname ownership"));
             }

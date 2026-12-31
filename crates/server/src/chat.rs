@@ -1,0 +1,384 @@
+use crate::{SERVER, fold_nick};
+use i2pr_ircd_wire::{Message, encode_server_line};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+
+pub(crate) const QUEUE_CAPACITY: usize = 64;
+const MAX_CHANNELS: usize = 128;
+const MAX_CHANNELS_PER_CLIENT: usize = 16;
+const MAX_CHANNEL_NAME: usize = 50;
+
+pub(crate) type ChatPool = Arc<Mutex<ChatState>>;
+
+#[derive(Default)]
+pub(crate) struct ChatState {
+    users: BTreeMap<String, User>,
+    channels: BTreeMap<String, Channel>,
+}
+
+struct User {
+    nick: String,
+    channels: BTreeSet<String>,
+    out: SyncSender<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+}
+
+struct Channel {
+    name: String,
+    members: BTreeSet<String>,
+}
+
+impl User {
+    fn enqueue(&self, bytes: &[u8]) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        match self.out.try_send(bytes.to_vec()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+pub(crate) struct NickLease {
+    pool: ChatPool,
+    key: String,
+}
+
+impl NickLease {
+    pub(crate) fn acquire(
+        pool: &ChatPool,
+        nick: &str,
+        out: SyncSender<Vec<u8>>,
+        closed: Arc<AtomicBool>,
+    ) -> io::Result<Option<Self>> {
+        let key = fold_nick(nick);
+        let mut state = pool.lock().map_err(|_| io::Error::other("chat state unavailable"))?;
+        if state.users.contains_key(&key) {
+            return Ok(None);
+        }
+        state.users.insert(key.clone(), User {
+            nick: nick.to_owned(),
+            channels: BTreeSet::new(),
+            out,
+            closed,
+        });
+        Ok(Some(Self {
+            pool: pool.clone(),
+            key,
+        }))
+    }
+
+    pub(crate) fn dispatch(&self, message: &Message<'_>) -> io::Result<bool> {
+        let mut state = self.pool.lock().map_err(|_| io::Error::other("chat state unavailable"))?;
+        let args = message.params();
+        if message.is_command(b"JOIN") {
+            state.join(&self.key, args);
+        } else if message.is_command(b"PART") {
+            state.part(&self.key, args);
+        } else if message.is_command(b"PRIVMSG") {
+            state.message(&self.key, args, false);
+        } else if message.is_command(b"NOTICE") {
+            state.message(&self.key, args, true);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for NickLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.pool.lock() {
+            state.remove(&self.key);
+        }
+    }
+}
+
+fn channel_name(raw: &[u8]) -> Option<&str> {
+    if raw.len() < 2
+        || raw.len() > MAX_CHANNEL_NAME
+        || raw[0] != b'#'
+        || !raw[1..].iter().all(|byte| byte.is_ascii_graphic() && !matches!(*byte, b',' | b':' | b'#'))
+    {
+        return None;
+    }
+    std::str::from_utf8(raw).ok()
+}
+
+fn safe_target(raw: &[u8]) -> &[u8] {
+    if !raw.is_empty()
+        && raw.len() <= MAX_CHANNEL_NAME
+        && raw.iter().all(|byte| byte.is_ascii_graphic() && *byte != b':')
+    {
+        raw
+    } else {
+        b"*"
+    }
+}
+
+fn prefix(nick: &str) -> String {
+    format!("{nick}!guest@irc.local")
+}
+
+impl ChatState {
+    fn reply(&self, key: &str, code: &[u8], args: &[&[u8]]) {
+        let Some(user) = self.users.get(key) else { return };
+        let mut params = Vec::with_capacity(1 + args.len());
+        params.push(user.nick.as_bytes());
+        params.extend_from_slice(args);
+        if let Ok(line) = encode_server_line(Some(SERVER.as_bytes()), code, &params) {
+            user.enqueue(&line);
+        }
+    }
+
+    fn fanout(&self, members: &BTreeSet<String>, exclude: Option<&str>, line: &[u8]) {
+        for member in members {
+            if exclude != Some(member.as_str()) && let Some(user) = self.users.get(member) {
+                user.enqueue(line);
+            }
+        }
+    }
+
+    fn join(&mut self, key: &str, args: &[&[u8]]) {
+        let Some(&raw) = args.first() else {
+            self.reply(key, b"461", &[b"JOIN", b"Not enough parameters"]);
+            return;
+        };
+        let Some(name) = channel_name(raw).filter(|_| args.len() == 1) else {
+            self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
+            return;
+        };
+        let channel_key = fold_nick(name);
+        let Some(user) = self.users.get(key) else { return };
+        if user.channels.contains(&channel_key) {
+            return;
+        }
+        if user.channels.len() >= MAX_CHANNELS_PER_CLIENT
+            || (!self.channels.contains_key(&channel_key) && self.channels.len() >= MAX_CHANNELS)
+        {
+            self.reply(key, b"405", &[raw, b"Too many channels"]);
+            return;
+        }
+        let mask = prefix(&user.nick);
+        let channel = self.channels.entry(channel_key.clone()).or_insert_with(|| Channel {
+            name: name.to_owned(),
+            members: BTreeSet::new(),
+        });
+        channel.members.insert(key.to_owned());
+        if let Some(user) = self.users.get_mut(key) {
+            user.channels.insert(channel_key.clone());
+        }
+        let channel = &self.channels[&channel_key];
+        let name = channel.name.as_bytes();
+        if let Ok(line) = encode_server_line(Some(mask.as_bytes()), b"JOIN", &[name]) {
+            self.fanout(&channel.members, None, &line);
+        }
+        self.reply(key, b"331", &[name, b"No topic is set"]);
+        let mut names = String::new();
+        for member in &channel.members {
+            if let Some(user) = self.users.get(member) {
+                if names.len() + user.nick.len() + 1 > 350 {
+                    self.reply(key, b"353", &[b"=", name, names.as_bytes()]);
+                    names.clear();
+                }
+                if !names.is_empty() {
+                    names.push(' ');
+                }
+                names.push_str(&user.nick);
+            }
+        }
+        if !names.is_empty() {
+            self.reply(key, b"353", &[b"=", name, names.as_bytes()]);
+        }
+        self.reply(key, b"366", &[name, b"End of NAMES list"]);
+    }
+
+    fn part(&mut self, key: &str, args: &[&[u8]]) {
+        let Some(&raw) = args.first() else {
+            self.reply(key, b"461", &[b"PART", b"Not enough parameters"]);
+            return;
+        };
+        let Some(name) = channel_name(raw).filter(|_| args.len() <= 2) else {
+            self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
+            return;
+        };
+        let channel_key = fold_nick(name);
+        let Some(channel) = self.channels.get(&channel_key) else {
+            self.reply(key, b"403", &[raw, b"No such channel"]);
+            return;
+        };
+        if !channel.members.contains(key) {
+            self.reply(key, b"442", &[raw, b"You're not on that channel"]);
+            return;
+        }
+        let Some(user) = self.users.get(key) else { return };
+        let mask = prefix(&user.nick);
+        let mut params = vec![channel.name.as_bytes()];
+        if let Some(reason) = args.get(1) {
+            params.push(reason);
+        }
+        let Ok(line) = encode_server_line(Some(mask.as_bytes()), b"PART", &params) else {
+            self.reply(key, b"417", &[b"Input line too long"]);
+            return;
+        };
+        self.fanout(&channel.members, None, &line);
+        self.remove_membership(key, &channel_key);
+    }
+
+    fn message(&self, key: &str, args: &[&[u8]], notice: bool) {
+        let reject = |code: &[u8], params: &[&[u8]]| {
+            if !notice {
+                self.reply(key, code, params);
+            }
+        };
+        let Some(&target) = args.first().filter(|target| !target.is_empty()) else {
+            reject(b"411", &[b"No recipient given"]);
+            return;
+        };
+        let Some(&body) = args.get(1).filter(|body| !body.is_empty()) else {
+            reject(b"412", &[b"No text to send"]);
+            return;
+        };
+        if args.len() != 2 {
+            reject(b"461", &[b"PRIVMSG", b"Invalid parameters"]);
+            return;
+        }
+        let Some(sender) = self.users.get(key) else { return };
+        let mask = prefix(&sender.nick);
+        let command: &[u8] = if notice { b"NOTICE" } else { b"PRIVMSG" };
+        if target.starts_with(b"#") {
+            let Some(name) = channel_name(target) else {
+                reject(b"403", &[safe_target(target), b"No such channel"]);
+                return;
+            };
+            let Some(channel) = self.channels.get(&fold_nick(name)) else {
+                reject(b"403", &[target, b"No such channel"]);
+                return;
+            };
+            if !channel.members.contains(key) {
+                reject(b"404", &[target, b"Cannot send to channel"]);
+                return;
+            }
+            match encode_server_line(Some(mask.as_bytes()), command, &[channel.name.as_bytes(), body]) {
+                Ok(line) => self.fanout(&channel.members, Some(key), &line),
+                Err(_) => reject(b"417", &[b"Input line too long"]),
+            }
+        } else {
+            let recipient = std::str::from_utf8(target)
+                .ok()
+                .filter(|nick| nick.is_ascii() && nick.len() <= 30)
+                .and_then(|nick| self.users.get(&fold_nick(nick)));
+            let Some(recipient) = recipient else {
+                reject(b"401", &[safe_target(target), b"No such nick"]);
+                return;
+            };
+            match encode_server_line(Some(mask.as_bytes()), command, &[recipient.nick.as_bytes(), body]) {
+                Ok(line) => recipient.enqueue(&line),
+                Err(_) => reject(b"417", &[b"Input line too long"]),
+            }
+        }
+    }
+
+    fn remove_membership(&mut self, key: &str, channel_key: &str) {
+        if let Some(user) = self.users.get_mut(key) {
+            user.channels.remove(channel_key);
+        }
+        if let Some(channel) = self.channels.get_mut(channel_key) {
+            channel.members.remove(key);
+            if channel.members.is_empty() {
+                self.channels.remove(channel_key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        let Some(user) = self.users.remove(key) else { return };
+        let mut recipients = BTreeSet::new();
+        for channel_key in user.channels {
+            if let Some(channel) = self.channels.get(&channel_key) {
+                recipients.extend(channel.members.iter().filter(|member| member.as_str() != key).cloned());
+            }
+            self.remove_membership(key, &channel_key);
+        }
+        if let Ok(line) = encode_server_line(Some(prefix(&user.nick).as_bytes()), b"QUIT", &[b"Client disconnected"]) {
+            self.fanout(&recipients, None, &line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn full_queue_marks_only_slow_session_closed() {
+        let (out, rx) = sync_channel(QUEUE_CAPACITY);
+        let closed = Arc::new(AtomicBool::new(false));
+        let slow = User { nick: "slow".into(), channels: BTreeSet::new(), out, closed: closed.clone() };
+        for _ in 0..QUEUE_CAPACITY {
+            slow.enqueue(b"PING x\r\n");
+        }
+        assert!(!closed.load(Ordering::Acquire));
+        slow.enqueue(b"PING y\r\n");
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(rx.try_iter().count(), QUEUE_CAPACITY);
+        slow.enqueue(b"PING z\r\n");
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn full_target_queue_does_not_block_other_owner_and_cleanup_releases_membership() {
+        let pool = Arc::new(Mutex::new(ChatState::default()));
+        let (slow_out, slow_rx) = sync_channel(QUEUE_CAPACITY);
+        let slow_closed = Arc::new(AtomicBool::new(false));
+        let slow = NickLease::acquire(&pool, "Slow", slow_out, slow_closed.clone())
+            .unwrap()
+            .unwrap();
+        let (fast_out, fast_rx) = sync_channel(QUEUE_CAPACITY);
+        let fast_closed = Arc::new(AtomicBool::new(false));
+        let fast = NickLease::acquire(&pool, "Fast", fast_out, fast_closed.clone())
+            .unwrap()
+            .unwrap();
+        let dispatch = |owner: &NickLease, input: &[u8]| {
+            let message = i2pr_ircd_wire::parse_line(input, i2pr_ircd_wire::Direction::Client)
+                .unwrap()
+                .unwrap();
+            assert!(owner.dispatch(&message).unwrap());
+        };
+        dispatch(&slow, b"JOIN #shared\r\n");
+        dispatch(&fast, b"JOIN #shared\r\n");
+        slow_rx.try_iter().for_each(drop);
+        fast_rx.try_iter().for_each(drop);
+        for _ in 0..=QUEUE_CAPACITY {
+            dispatch(&fast, b"PRIVMSG Slow x\r\n");
+        }
+        assert!(slow_closed.load(Ordering::Acquire));
+        assert!(!fast_closed.load(Ordering::Acquire));
+        assert_eq!(slow_rx.try_iter().count(), QUEUE_CAPACITY);
+        drop(slow);
+        assert_eq!(
+            fast_rx.try_recv().unwrap().as_slice(),
+            b":Slow!guest@irc.local QUIT :Client disconnected\r\n"
+        );
+        let (replacement_out, _replacement_rx) = sync_channel(QUEUE_CAPACITY);
+        let _replacement = NickLease::acquire(
+            &pool,
+            "sLOW",
+            replacement_out,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+        .unwrap();
+        let state = pool.lock().unwrap();
+        assert!(state.users["slow"].channels.is_empty());
+        assert_eq!(state.channels["#shared"].members.len(), 1);
+        assert!(state.channels["#shared"].members.contains("fast"));
+    }
+
+}
