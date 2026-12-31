@@ -5,7 +5,9 @@ use std::io::{self, BufReader, Read, Write};
 use base64ct::{Base64, Encoding};
 use sha2::{Digest, Sha256};
 
-use crate::{Authority, Direction, LinkError, LinkTable, LinkToken, NodeId, RequestVerifier, TransportPin};
+use crate::{
+    Authority, Direction, LinkError, LinkTable, LinkToken, NodeId, RequestVerifier, TransportPin,
+};
 
 const MAX_PREFACE: usize = 16 * 1024;
 const MAX_STATUS: usize = 1024;
@@ -21,17 +23,15 @@ impl I2pDestination {
     /// Full public Destination only: no hostname, b32 alias, or private key.
     pub fn parse(input: &str) -> Result<Self, StreamError> {
         if input.len() > MAX_PREFACE
-            || !input.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'~' | b'=')
-            })
+            || !input
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'~' | b'='))
         {
             return Err(StreamError::InvalidDestination);
         }
         let standard = input.replace('-', "+").replace('~', "/");
         let decoded = Base64::decode_vec(&standard).map_err(|_| StreamError::InvalidDestination)?;
-        if decoded.len() < MIN_DESTINATION_BYTES
-            || Base64::encode_string(&decoded) != standard
-        {
+        if decoded.len() < MIN_DESTINATION_BYTES || Base64::encode_string(&decoded) != standard {
             return Err(StreamError::InvalidDestination);
         }
         let certificate_len = usize::from(u16::from_be_bytes([decoded[385], decoded[386]]));
@@ -39,8 +39,8 @@ impl I2pDestination {
             return Err(StreamError::InvalidDestination);
         }
         let digest: [u8; 32] = Sha256::digest(&decoded).into();
-        let pin = TransportPin::i2p_destination(digest)
-            .map_err(|_| StreamError::InvalidDestination)?;
+        let pin =
+            TransportPin::i2p_destination(digest).map_err(|_| StreamError::InvalidDestination)?;
         Ok(Self {
             canonical: input.to_owned(),
             pin,
