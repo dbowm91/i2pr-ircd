@@ -183,6 +183,7 @@ dependencies = [
  "argon2",
  "getrandom",
  "ircd-network",
+ "sha2",
  "subtle",
  "zeroize",
 ]

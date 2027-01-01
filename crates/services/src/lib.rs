@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod durable;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use ircd_network::PrincipalId;
 use std::collections::{BTreeMap, BTreeSet};
