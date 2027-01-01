@@ -297,7 +297,11 @@ impl ChatState {
                 &[b"@", channel.name.as_bytes(), names.as_bytes()],
             );
         }
-        self.reply(key, b"366", &[channel.name.as_bytes(), b"End of NAMES list"]);
+        self.reply(
+            key,
+            b"366",
+            &[channel.name.as_bytes(), b"End of NAMES list"],
+        );
     }
 
     fn names(&self, key: &str, args: &[&[u8]]) {
