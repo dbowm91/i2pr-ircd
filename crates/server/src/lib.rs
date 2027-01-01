@@ -13,7 +13,8 @@ mod sasl;
 fn credential_fixture_guard() -> std::sync::MutexGuard<'static, ()> {
     // Avoid resource contention between independent fixed-cost KDF fixtures.
     static GATE: Mutex<()> = Mutex::new(());
-    GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 use chat::{ChatPool, ChatState, MAX_CHANNEL_NAME, MAX_TOPIC_LEN, NickLease, QUEUE_CAPACITY};
