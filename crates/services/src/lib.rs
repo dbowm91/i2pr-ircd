@@ -63,9 +63,12 @@ fn valid_password(password: &[u8]) -> bool {
     (PASSWORD_MIN..=PASSWORD_MAX).contains(&password.len())
 }
 
-fn derive(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; HASH_LEN]>, AccountError> {
-    let params = Params::new(64 * 1024, 3, 1, Some(HASH_LEN))
-        .map_err(|_| AccountError::Unavailable)?;
+fn derive(
+    password: &[u8],
+    salt: &[u8; SALT_LEN],
+) -> Result<Zeroizing<[u8; HASH_LEN]>, AccountError> {
+    let params =
+        Params::new(64 * 1024, 3, 1, Some(HASH_LEN)).map_err(|_| AccountError::Unavailable)?;
     let mut hash = Zeroizing::new([0; HASH_LEN]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password, salt, &mut hash[..])
@@ -236,7 +239,10 @@ impl AccountStore {
     ) -> Result<(), AccountError> {
         self.authenticate(name, current)?;
         let credential = Credential::new(replacement)?;
-        let record = self.accounts.get_mut(name).ok_or(AccountError::Unavailable)?;
+        let record = self
+            .accounts
+            .get_mut(name)
+            .ok_or(AccountError::Unavailable)?;
         record.credential = credential;
         Ok(())
     }
@@ -358,12 +364,33 @@ mod tests {
     fn account_names_are_bounded_and_distinct_from_nicknames() {
         assert_eq!(name("MiXeD_1"), name("mixed_1"));
         assert_ne!(name("a-b"), name("a_b"));
-        for invalid in ["", "1abc", "foo bar", "#foo", "a\\b", "a\n", "é", "a123456789012345678901234"] {
+        for invalid in [
+            "",
+            "1abc",
+            "foo bar",
+            "#foo",
+            "a\\b",
+            "a\n",
+            "é",
+            "a123456789012345678901234",
+        ] {
             assert_eq!(AccountName::new(invalid), Err(AccountError::InvalidName));
         }
         assert_eq!(format!("{:?}", name("alice")), "AccountName([redacted])");
         assert!(AccountStore::new(0).is_err());
         assert!(AccountStore::new(MAX_ACCOUNTS + 1).is_err());
+    }
+
+    #[test]
+    fn argon2id_profile_matches_independent_known_answer() {
+        let salt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let expected = [
+            0x22, 0x19, 0x9a, 0x5e, 0x91, 0x19, 0xe8, 0x60, 0x6f, 0xdc, 0xc4, 0xdb, 0x4d, 0x70,
+            0x54, 0x19, 0x2f, 0xb9, 0x63, 0x40, 0xab, 0x32, 0x1a, 0x87, 0x34, 0x7b, 0x5f, 0x71,
+            0xcc, 0x58, 0xae, 0xdb,
+        ];
+        let actual = derive(FIRST, &salt).unwrap();
+        assert!(bool::from(actual.as_slice().ct_eq(&expected)));
     }
 
     #[test]
@@ -378,12 +405,27 @@ mod tests {
         assert!(store.accounts[&alice].credential.hash != store.accounts[&bob].credential.hash);
 
         assert_eq!(store.authenticate(&name("ALICE"), FIRST), Ok(principal));
-        assert_eq!(store.authenticate(&alice, SECOND), Err(AccountError::Denied));
-        assert_eq!(store.authenticate(&name("unknown"), FIRST), Err(AccountError::Denied));
+        assert_eq!(
+            store.authenticate(&alice, SECOND),
+            Err(AccountError::Denied)
+        );
+        assert_eq!(
+            store.authenticate(&name("unknown"), FIRST),
+            Err(AccountError::Denied)
+        );
         assert_eq!(store.authenticate(&alice, b"x"), Err(AccountError::Denied));
-        assert_eq!(store.authenticate(&alice, &vec![1; PASSWORD_MAX + 1]), Err(AccountError::Denied));
-        assert_eq!(store.register(alice.clone(), FIRST), Err(AccountError::AlreadyRegistered));
-        assert_eq!(store.register(name("new"), FIRST), Err(AccountError::Capacity));
+        assert_eq!(
+            store.authenticate(&alice, &vec![1; PASSWORD_MAX + 1]),
+            Err(AccountError::Denied)
+        );
+        assert_eq!(
+            store.register(alice.clone(), FIRST),
+            Err(AccountError::AlreadyRegistered)
+        );
+        assert_eq!(
+            store.register(name("new"), FIRST),
+            Err(AccountError::Capacity)
+        );
         let snapshot = store.snapshot();
         assert!(!snapshot.as_bytes().windows(FIRST.len()).any(|w| w == FIRST));
         assert_eq!(format!("{snapshot:?}"), "AccountSnapshot([redacted])");
@@ -392,10 +434,16 @@ mod tests {
         let mut restored = AccountStore::restore(2, snapshot.as_bytes()).unwrap();
         assert!(restored.snapshot().as_bytes() == snapshot.as_bytes());
         assert_eq!(restored.authenticate(&alice, FIRST), Ok(principal));
-        assert_eq!(restored.change_password(&alice, FIRST, b"short"), Err(AccountError::InvalidPassword));
+        assert_eq!(
+            restored.change_password(&alice, FIRST, b"short"),
+            Err(AccountError::InvalidPassword)
+        );
         assert!(restored.snapshot().as_bytes() == snapshot.as_bytes());
         restored.change_password(&alice, FIRST, SECOND).unwrap();
-        assert_eq!(restored.authenticate(&alice, FIRST), Err(AccountError::Denied));
+        assert_eq!(
+            restored.authenticate(&alice, FIRST),
+            Err(AccountError::Denied)
+        );
         assert_eq!(restored.authenticate(&alice, SECOND), Ok(principal));
         let mut roundtrip = AccountStore::restore(2, restored.snapshot().as_bytes()).unwrap();
         assert_eq!(roundtrip.authenticate(&alice, SECOND), Ok(principal));
@@ -426,10 +474,16 @@ mod tests {
             encoded(&[entry("bob", 2, 4), entry("alice", 1, 2)]),
             vec![0; SNAPSHOT_MAX + 1],
         ] {
-            assert!(matches!(AccountStore::restore(2, &bad), Err(AccountError::InvalidSnapshot)));
+            assert!(matches!(
+                AccountStore::restore(2, &bad),
+                Err(AccountError::InvalidSnapshot)
+            ));
         }
         for count in 0..good.len() {
-            assert!(matches!(AccountStore::restore(2, &good[..count]), Err(AccountError::InvalidSnapshot)));
+            assert!(matches!(
+                AccountStore::restore(2, &good[..count]),
+                Err(AccountError::InvalidSnapshot)
+            ));
         }
     }
 
@@ -438,7 +492,10 @@ mod tests {
         let mut store = AccountStore::new(1).unwrap();
         let empty = store.snapshot();
         for invalid in [b"x".as_slice(), &[1; PASSWORD_MAX + 1]] {
-            assert_eq!(store.register(name("alice"), invalid), Err(AccountError::InvalidPassword));
+            assert_eq!(
+                store.register(name("alice"), invalid),
+                Err(AccountError::InvalidPassword)
+            );
             assert!(store.snapshot().as_bytes() == empty.as_bytes());
         }
     }
