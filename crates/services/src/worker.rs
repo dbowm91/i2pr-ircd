@@ -211,8 +211,8 @@ impl State {
         };
         if severe {
             self.unavailable = true;
-            self.available.store(false, Ordering::Release);
             self.invalidate(None);
+            self.available.store(false, Ordering::Release);
         }
         result
     }
@@ -279,8 +279,8 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.available.store(false, Ordering::Release);
         self.invalidate(None);
+        self.available.store(false, Ordering::Release);
     }
 }
 

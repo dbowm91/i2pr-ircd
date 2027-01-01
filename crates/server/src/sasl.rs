@@ -108,29 +108,7 @@ impl SaslSession {
         limits: Limits,
         stop: &AtomicBool,
     ) -> io::Result<()> {
-        if self.proof.as_ref().is_some_and(|(_, p)| !p.is_current()) {
-            self.proof = None;
-            let mask = format!("{}!guest@{SERVER}", session.nickname().unwrap_or("*"));
-            numeric(
-                stream,
-                b"901",
-                &[
-                    Self::nick(session),
-                    mask.as_bytes(),
-                    b"You are now logged out",
-                ],
-                limits,
-                stop,
-            )?;
-        }
-        if self.available && !self.owner.is_available() {
-            self.available = false;
-            self.sasl = false;
-            self.abort(stream, session, limits, stop)?;
-            if self.notify {
-                Self::cap(stream, session, b"DEL", b"sasl", limits, stop)?;
-            }
-        }
+        self.poll_health(self.owner.is_available(), stream, session, limits, stop)?;
         let outcome = match &self.exchange {
             Exchange::Pending(_, ticket) => match ticket.try_result() {
                 Ok(None) => return Ok(()),
@@ -195,6 +173,45 @@ impl SaslSession {
                 limits,
                 stop,
             )?;
+        }
+        Ok(())
+    }
+
+    fn poll_health(
+        &mut self,
+        observed_available: bool,
+        stream: &mut TcpStream,
+        session: &Session,
+        limits: Limits,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        let sealed = self.available && !observed_available;
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|(_, p)| sealed || !p.is_current())
+        {
+            self.proof = None;
+            let mask = format!("{}!guest@{SERVER}", session.nickname().unwrap_or("*"));
+            numeric(
+                stream,
+                b"901",
+                &[
+                    Self::nick(session),
+                    mask.as_bytes(),
+                    b"You are now logged out",
+                ],
+                limits,
+                stop,
+            )?;
+        }
+        if sealed {
+            self.available = false;
+            self.sasl = false;
+            self.abort(stream, session, limits, stop)?;
+            if self.notify {
+                Self::cap(stream, session, b"DEL", b"sasl", limits, stop)?;
+            }
         }
         Ok(())
     }
@@ -789,5 +806,42 @@ mod tests {
         assert_eq!(line(&mut fresh), ":irc.local CAP * LS cap-notify\r\n");
         assert_eq!(line(&mut fresh), ":irc.local CAP * NAK sasl\r\n");
         server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn sealed_health_observation_logs_out_even_before_proof_bit_changes() {
+        let owner = owner(PASS);
+        let proof = wait(
+            owner
+                .try_authenticate(AccountName::new("alice").unwrap(), PASS)
+                .unwrap(),
+        );
+        assert!(proof.is_current());
+        let mut state = SaslSession::new(owner.clone());
+        state.proof = Some((AccountName::new("alice").unwrap(), proof));
+        state.sasl = true;
+        state.notify = true;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = connect(listener.local_addr().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        let session = Session::new();
+        // Simulate the stale local proof observation without scheduling races.
+        state
+            .poll_health(
+                false,
+                &mut stream,
+                &session,
+                Limits::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            line(&mut client),
+            ":irc.local 901 * *!guest@irc.local :You are now logged out\r\n"
+        );
+        assert_eq!(line(&mut client), ":irc.local CAP * DEL sasl\r\n");
+        assert!(state.proof.is_none());
+        assert!(!state.sasl);
+        assert!(!state.available);
     }
 }
