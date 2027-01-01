@@ -111,7 +111,7 @@ No separate federation service is required for the single-server target.
 
 ## Bounded credential owner
 
-`CredentialWorker` moves an initialized in-memory account table, or supported Linux/macOS durable owner, into one dedicated OS thread. The socket layer can submit typed operations with `try_register`, `try_authenticate`, `try_rotate`, or `try_validate` and poll each ticket with `try_result`. The queue is configurable from 1 to 16 pending requests, with one active operation; the authentication proof table allows 1 to 256 live proofs. Password size is checked before a bounded zeroizing copy enters the queue; no request-supplied KDF cost or generic closure is exposed. Saturation returns Busy rather than blocking the caller.
+`CredentialWorker` moves an initialized in-memory account table, or supported Linux/macOS durable owner, into one dedicated OS thread. The socket layer can submit typed operations with `try_register`, `try_authenticate`, `try_rotate`, `try_validate`, or `try_rotate_authorized` and poll each ticket with `try_result`. The queue is configurable from 1 to 16 pending requests, with one active operation; the authentication proof table allows 1 to 256 live proofs. Password size is checked before a bounded zeroizing copy enters the queue; no request-supplied KDF cost or generic closure is exposed. Saturation returns Busy rather than blocking the caller.
 
 Canceling a queued ticket prevents its operation. Once started, an operation may finish even if the caller cancels or drops its ticket; a lost mutation receipt therefore leaves the result uncertain. Do not retry a mutation automatically. Only the supervisor should call blocking `shutdown`; it cancels queued work and waits for the active KDF or persistence operation, which cannot be forcibly interrupted inside the process. Dropping the worker stops admission and invalidates proofs immediately without joining from the caller. A severe backend failure invalidates every proof and seals that worker; reopening a durable owner is a separate explicit operator operation, not automatic reset or recovery.
 
@@ -156,5 +156,40 @@ rotation before the notification poll, repeated denial and new authentication
 after close. Its independent sessions deliberately allow the same fixture
 nickname to demonstrate that a nickname is not the account credential;
 global nickname ownership is not tested by this driver. No real credentials,
-public listener options, account-changing wire services, I2P traffic or
+public listener options, production account-changing wire services, I2P traffic or
 production authorization are added. The default listener still refuses SASL.
+
+### Proof-bound password change
+
+The credential owner exposes a typed password-change operation that takes its
+own nonserializable connection proof, target account and current/replacement
+credentials. It validates proof membership and owner health inside the
+serialized worker job, verifies the target account's principal and current
+credential, and rechecks proof liveness after the replacement KDF before
+admitting the mutation. The durable backend stages the replacement and
+rechecks again before beginning its existing atomic file replacement. Other
+owner operations cannot interleave with this action. A completed change
+revokes every proof for that account and leaves unrelated accounts unchanged.
+
+A lost or timed-out result after mutation admission can be uncertain, as can
+a durable replacement failure. A queued canceled request does not run.
+Disconnect or revocation before the guarded mutation is refused; a disconnect
+after admission does not establish rollback. Do not automatically replay an
+uncertain mutation.
+
+A protected synthetic fixture exercises the actual IRC line parser and owner
+operation through its independently verified TLS stream, using the internal
+test grammar `PRIVMSG NickServ :SET PASSWORD <account> <current> <replacement>`.
+This grammar is not an advertised NickServ wire API. A registered anonymous
+connection, a different account even with the correct target password,
+malformed input, and a stale proof are denied. A fresh same-account proof can
+change the credential, receives an explicit result, and is logged out by
+revocation. The fixture uses disposable synthetic passwords only, with no
+credential reflection. The Unix durable fixture reopens the store and verifies
+that old credentials are refused, the replacement authenticates, and another
+account remains intact. A deterministic queued rotation/revocation test covers
+stale proof admission, and durable staging refusal preserves the prior snapshot.
+
+This adds no production credential parser, command routing, supported
+NickServ service syntax, public TLS mode, or SASL enablement. The normal server
+still depends only on the wire crate and does not use the credential owner.

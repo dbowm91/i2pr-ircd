@@ -4,8 +4,10 @@ use super::protected_ingress::ProtectedClient;
 use super::{Limits, SERVER};
 use base64ct::{Base64, Encoding};
 use i2pr_ircd_wire::{Action, Message, Reply, Session};
-use ircd_services::AccountName;
-use ircd_services::worker::{CredentialWorker, SessionProof, Ticket};
+use ircd_services::worker::{
+    CancelDisposition, CredentialWorker, SessionProof, Ticket, WorkerError,
+};
+use ircd_services::{AccountError, AccountName};
 use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -54,6 +56,26 @@ enum Exchange {
     Idle,
     Reading(Zeroizing<Vec<u8>>),
     Pending(AccountName, Ticket<SessionProof>),
+}
+
+pub(super) enum RotationOutcome {
+    Applied,
+    Denied,
+    Unknown,
+}
+
+fn rotation_failure(error: WorkerError) -> RotationOutcome {
+    match error {
+        WorkerError::Account(
+            AccountError::Denied | AccountError::InvalidPassword | AccountError::InvalidName,
+        )
+        | WorkerError::Canceled => RotationOutcome::Denied,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        WorkerError::Durable(ircd_services::durable::DurableError::Account(
+            AccountError::Denied | AccountError::InvalidPassword | AccountError::InvalidName,
+        )) => RotationOutcome::Denied,
+        _ => RotationOutcome::Unknown,
+    }
 }
 
 pub(super) struct SaslSession {
@@ -111,6 +133,46 @@ impl SaslSession {
                         && Instant::now() < deadline;
                 }
                 _ => return false,
+            }
+        }
+    }
+
+    pub(super) fn rotate_current(
+        &self,
+        name: AccountName,
+        current: &[u8],
+        replacement: &[u8],
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> RotationOutcome {
+        let Some((_, proof)) = &self.proof else {
+            return RotationOutcome::Denied;
+        };
+        if !self.available
+            || !proof.is_current()
+            || stop.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            return RotationOutcome::Denied;
+        }
+        let Ok(ticket) = self
+            .owner
+            .try_rotate_authorized(proof, name, current, replacement)
+        else {
+            return RotationOutcome::Denied;
+        };
+        loop {
+            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return match ticket.cancel() {
+                    CancelDisposition::NotStarted => RotationOutcome::Denied,
+                    CancelDisposition::InFlightOrComplete => RotationOutcome::Unknown,
+                };
+            }
+            match ticket.try_result() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(Some(Ok(()))) => return RotationOutcome::Applied,
+                Ok(Some(Err(error))) => return rotation_failure(error),
+                Err(_) => return RotationOutcome::Unknown,
             }
         }
     }

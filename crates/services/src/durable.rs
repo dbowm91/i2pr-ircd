@@ -235,10 +235,21 @@ impl DurableAccountOwner {
         &mut self,
         operation: impl FnOnce(&mut AccountStore) -> Result<T, AccountError>,
     ) -> Result<T, DurableError> {
+        self.transaction_guarded(operation, || true)
+    }
+
+    fn transaction_guarded<T>(
+        &mut self,
+        operation: impl FnOnce(&mut AccountStore) -> Result<T, AccountError>,
+        still_authorized: impl Fn() -> bool,
+    ) -> Result<T, DurableError> {
         self.check()?;
         let snapshot = self.store.snapshot();
         let mut next = AccountStore::restore(self.limit, snapshot.as_bytes())?;
         let result = operation(&mut next)?;
+        if !still_authorized() {
+            return Err(AccountError::Denied.into());
+        }
         if let Err(error) = replace(&self.dir, &next, false) {
             self.poisoned = true;
             return Err(error);
@@ -282,6 +293,28 @@ impl DurableAccountOwner {
     ) -> Result<PrincipalId, DurableError> {
         self.transaction(|store| store.change_password_with_principal(name, current, replacement))
     }
+
+    pub(crate) fn change_password_authorized(
+        &mut self,
+        name: &AccountName,
+        principal: PrincipalId,
+        current: &[u8],
+        replacement: &[u8],
+        still_authorized: impl Fn() -> bool,
+    ) -> Result<PrincipalId, DurableError> {
+        self.transaction_guarded(
+            |store| {
+                store.change_password_authorized(
+                    name,
+                    principal,
+                    current,
+                    replacement,
+                    &still_authorized,
+                )
+            },
+            &still_authorized,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +355,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn authorized_credential_staging_rechecks_before_durable_replace() {
+        let fixture = Fixture::new();
+        let path = fixture.store();
+        let alice = AccountName::new("alice").unwrap();
+        let mut owner = DurableAccountOwner::initialize(&path, 1).unwrap();
+        let principal = owner.register(alice.clone(), FIRST).unwrap();
+        let before = fs::read(path.join(STATE)).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let still_authorized = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        };
+        assert!(matches!(
+            owner.change_password_authorized(&alice, principal, FIRST, SECOND, still_authorized),
+            Err(DurableError::Account(AccountError::Denied))
+        ));
+        assert_eq!(checks.get(), 3);
+        assert!(fs::read(path.join(STATE)).unwrap() == before);
+        drop(owner);
+        let mut owner = DurableAccountOwner::open(&path, 1).unwrap();
+        assert_eq!(owner.authenticate(&alice, FIRST), Ok(principal));
     }
 
     #[test]

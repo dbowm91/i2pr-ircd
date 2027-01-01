@@ -261,6 +261,34 @@ impl AccountStore {
         Ok(principal)
     }
 
+    pub(crate) fn change_password_authorized(
+        &mut self,
+        name: &AccountName,
+        principal: PrincipalId,
+        current: &[u8],
+        replacement: &[u8],
+        still_authorized: impl Fn() -> bool,
+    ) -> Result<PrincipalId, AccountError> {
+        if !still_authorized()
+            || self.accounts.get(name).map(|record| record.principal) != Some(principal)
+        {
+            return Err(AccountError::Denied);
+        }
+        if self.authenticate(name, current)? != principal {
+            return Err(AccountError::Denied);
+        }
+        let credential = Credential::new(replacement)?;
+        if !still_authorized() {
+            return Err(AccountError::Denied);
+        }
+        let record = self
+            .accounts
+            .get_mut(name)
+            .ok_or(AccountError::Unavailable)?;
+        record.credential = credential;
+        Ok(principal)
+    }
+
     pub fn snapshot(&self) -> AccountSnapshot {
         let mut output = Zeroizing::new(Vec::with_capacity(
             SNAPSHOT_MAGIC.len() + 3 + self.accounts.len() * (1 + NAME_MAX + 16 + CREDENTIAL_LEN),
