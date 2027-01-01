@@ -313,7 +313,7 @@ fn joined(client: &mut BufReader<TcpStream>, nick: &str, channel: &str) {
         format!(":{nick}!guest@irc.local JOIN {channel}\r\n")
     );
     assert!(line(client).starts_with(&format!(":irc.local 331 {nick} {channel} ")));
-    assert!(line(client).starts_with(&format!(":irc.local 353 {nick} = {channel} ")));
+    assert!(line(client).starts_with(&format!(":irc.local 353 {nick} @ {channel} ")));
     assert!(line(client).starts_with(&format!(":irc.local 366 {nick} {channel} ")));
 }
 
@@ -427,5 +427,136 @@ fn channel_limits_recover_after_part_and_last_member_disconnect() {
     send(&mut b, b"PRIVMSG #extra :gone\r\nJOIN #extra\r\n");
     assert!(line(&mut b).starts_with(":irc.local 403 Alpha #extra "));
     joined(&mut b, "Alpha", "#extra");
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta"), (&mut c, "Gamma")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    send(&mut a, b"JOIN #Shared\r\n");
+    joined(&mut a, "Alpha", "#Shared");
+    send(&mut c, b"JOIN #Other\r\n");
+    joined(&mut c, "Gamma", "#Other");
+
+    send(&mut a, b"TOPIC #sHARED\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 331 Alpha #Shared :No topic is set\r\n"
+    );
+    send(&mut a, b"TOPIC #shared :first private topic\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Alpha!guest@irc.local TOPIC #Shared :first private topic\r\n"
+    );
+    send(
+        &mut c,
+        b"TOPIC #shared\r\nTOPIC #shared :intrusion\r\nMODE #shared\r\nNAMES #shared\r\nNAMES\r\n",
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            line(&mut c),
+            ":irc.local 403 Gamma #shared :No such channel\r\n"
+        );
+    }
+    assert_eq!(
+        line(&mut c),
+        ":irc.local 366 Gamma #shared :End of NAMES list\r\n"
+    );
+    assert_eq!(line(&mut c), ":irc.local 353 Gamma @ #Other Gamma\r\n");
+    assert_eq!(
+        line(&mut c),
+        ":irc.local 366 Gamma * :End of NAMES list\r\n"
+    );
+
+    send(&mut b, b"JOIN #shared\r\n");
+    assert_eq!(line(&mut b), ":Beta!guest@irc.local JOIN #Shared\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 332 Beta #Shared :first private topic\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 353 Beta @ #Shared :Alpha Beta\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 366 Beta #Shared :End of NAMES list\r\n"
+    );
+    assert_eq!(line(&mut a), ":Beta!guest@irc.local JOIN #Shared\r\n");
+    send(
+        &mut b,
+        b"NAMES #shared\r\nMODE #shared\r\nMODE #shared -n\r\nMODE #shared\r\n",
+    );
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 353 Beta @ #Shared :Alpha Beta\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 366 Beta #Shared :End of NAMES list\r\n"
+    );
+    assert_eq!(line(&mut b), ":irc.local 324 Beta #Shared +ns\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 482 Beta #Shared :You're not channel operator\r\n"
+    );
+    assert_eq!(line(&mut b), ":irc.local 324 Beta #Shared +ns\r\n");
+
+    send(&mut b, b"TOPIC #shared :changed by member\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Beta!guest@irc.local TOPIC #Shared :changed by member\r\n"
+        );
+    }
+    let boundary = format!("{} end", "x".repeat(196));
+    send(&mut a, format!("TOPIC #shared :{boundary}\r\n").as_bytes());
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            format!(":Alpha!guest@irc.local TOPIC #Shared :{boundary}\r\n")
+        );
+    }
+    let oversized = format!("TOPIC #shared :{}\r\n", "x".repeat(201));
+    send(&mut b, oversized.as_bytes());
+    assert_eq!(line(&mut b), ":irc.local 417 Beta :Topic too long\r\n");
+    send(&mut a, b"TOPIC #shared\r\n");
+    assert_eq!(
+        line(&mut a),
+        format!(":irc.local 332 Alpha #Shared :{boundary}\r\n")
+    );
+    send(&mut a, b"TOPIC #shared :\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local TOPIC #Shared :\r\n");
+    }
+    send(&mut b, b"TOPIC #shared\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 331 Beta #Shared :No topic is set\r\n"
+    );
+    send(&mut a, b"TOPIC #shared :last topic\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Alpha!guest@irc.local TOPIC #Shared :last topic\r\n"
+        );
+    }
+
+    send(&mut a, b"PART #Shared\r\n");
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local PART #Shared\r\n");
+    assert_eq!(line(&mut b), ":Alpha!guest@irc.local PART #Shared\r\n");
+    send(&mut b, b"QUIT\r\n");
+    closed(&mut b);
+    send(&mut c, b"PING fence\r\n");
+    assert_eq!(line(&mut c), "PONG irc.local fence\r\n");
+    send(&mut c, b"JOIN #shared\r\n");
+    joined(&mut c, "Gamma", "#shared");
     server.shutdown().unwrap();
 }

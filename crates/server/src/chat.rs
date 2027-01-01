@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 const MAX_CHANNELS: usize = 128;
 const MAX_CHANNELS_PER_CLIENT: usize = 16;
-const MAX_CHANNEL_NAME: usize = 50;
+pub(crate) const MAX_CHANNEL_NAME: usize = 50;
+pub(crate) const MAX_TOPIC_LEN: usize = 200;
+const MAX_NAMES_REPLY_FRAMES: usize = QUEUE_CAPACITY / 2;
 
 pub(crate) type ChatPool = Arc<Mutex<ChatState>>;
 
@@ -29,6 +31,7 @@ struct User {
 struct Channel {
     name: String,
     members: BTreeSet<String>,
+    topic: Option<Vec<u8>>,
 }
 
 impl User {
@@ -89,6 +92,12 @@ impl NickLease {
             state.join(&self.key, args);
         } else if message.is_command(b"PART") {
             state.part(&self.key, args);
+        } else if message.is_command(b"TOPIC") {
+            state.topic(&self.key, args);
+        } else if message.is_command(b"NAMES") {
+            state.names(&self.key, args);
+        } else if message.is_command(b"MODE") {
+            state.mode(&self.key, args);
         } else if message.is_command(b"PRIVMSG") {
             state.message(&self.key, args, false);
         } else if message.is_command(b"NOTICE") {
@@ -190,6 +199,7 @@ impl ChatState {
             .or_insert_with(|| Channel {
                 name: name.to_owned(),
                 members: BTreeSet::new(),
+                topic: None,
             });
         channel.members.insert(key.to_owned());
         if let Some(user) = self.users.get_mut(key) {
@@ -200,13 +210,72 @@ impl ChatState {
         if let Ok(line) = encode_server_line(Some(mask.as_bytes()), b"JOIN", &[name]) {
             self.fanout(&channel.members, None, &line);
         }
-        self.reply(key, b"331", &[name, b"No topic is set"]);
+        self.topic_reply(key, channel);
+        self.names_reply(key, channel);
+    }
+
+    fn topic_reply(&self, key: &str, channel: &Channel) {
+        if let Some(topic) = &channel.topic {
+            self.reply(key, b"332", &[channel.name.as_bytes(), topic]);
+        } else {
+            self.reply(key, b"331", &[channel.name.as_bytes(), b"No topic is set"]);
+        }
+    }
+
+    fn member_channel(&self, key: &str, raw: &[u8]) -> Option<&Channel> {
+        let name = channel_name(raw)?;
+        self.channels
+            .get(&fold_nick(name))
+            .filter(|channel| channel.members.contains(key))
+    }
+
+    fn topic(&mut self, key: &str, args: &[&[u8]]) {
+        let Some(&raw) = args.first() else {
+            self.reply(key, b"461", &[b"TOPIC", b"Not enough parameters"]);
+            return;
+        };
+        if args.len() > 2 {
+            self.reply(key, b"461", &[b"TOPIC", b"Invalid parameters"]);
+            return;
+        }
+        let Some(channel) = self.member_channel(key, raw) else {
+            self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
+            return;
+        };
+        let Some(&topic) = args.get(1) else {
+            self.topic_reply(key, channel);
+            return;
+        };
+        if topic.len() > MAX_TOPIC_LEN {
+            self.reply(key, b"417", &[b"Topic too long"]);
+            return;
+        }
+        let Some(user) = self.users.get(key) else {
+            return;
+        };
+        let mask = prefix(&user.nick);
+        let Ok(line) = encode_server_line(
+            Some(mask.as_bytes()),
+            b"TOPIC",
+            &[channel.name.as_bytes(), topic],
+        ) else {
+            self.reply(key, b"417", &[b"Input line too long"]);
+            return;
+        };
+        let channel_key = fold_nick(&channel.name);
+        if let Some(channel) = self.channels.get_mut(&channel_key) {
+            channel.topic = (!topic.is_empty()).then(|| topic.to_vec());
+        }
+        self.fanout(&self.channels[&channel_key].members, None, &line);
+    }
+
+    fn names_rows(&self, channel: &Channel) -> Vec<String> {
+        let mut rows = Vec::new();
         let mut names = String::new();
         for member in &channel.members {
             if let Some(user) = self.users.get(member) {
                 if names.len() + user.nick.len() + 1 > 350 {
-                    self.reply(key, b"353", &[b"=", name, names.as_bytes()]);
-                    names.clear();
+                    rows.push(std::mem::take(&mut names));
                 }
                 if !names.is_empty() {
                     names.push(' ');
@@ -215,9 +284,78 @@ impl ChatState {
             }
         }
         if !names.is_empty() {
-            self.reply(key, b"353", &[b"=", name, names.as_bytes()]);
+            rows.push(names);
         }
-        self.reply(key, b"366", &[name, b"End of NAMES list"]);
+        rows
+    }
+
+    fn names_reply(&self, key: &str, channel: &Channel) {
+        for names in self.names_rows(channel) {
+            self.reply(
+                key,
+                b"353",
+                &[b"@", channel.name.as_bytes(), names.as_bytes()],
+            );
+        }
+        self.reply(
+            key,
+            b"366",
+            &[channel.name.as_bytes(), b"End of NAMES list"],
+        );
+    }
+
+    fn names(&self, key: &str, args: &[&[u8]]) {
+        match args {
+            [] => {
+                let Some(user) = self.users.get(key) else {
+                    return;
+                };
+                let mut rows = Vec::new();
+                for channel_key in &user.channels {
+                    let channel = &self.channels[channel_key];
+                    for names in self.names_rows(channel) {
+                        if rows.len() >= MAX_NAMES_REPLY_FRAMES - 1 {
+                            self.reply(key, b"416", &[b"NAMES", b"Too many matches"]);
+                            self.reply(key, b"366", &[b"*", b"End of NAMES list"]);
+                            return;
+                        }
+                        rows.push((channel.name.as_bytes(), names));
+                    }
+                }
+                for (name, names) in rows {
+                    self.reply(key, b"353", &[b"@", name, names.as_bytes()]);
+                }
+                self.reply(key, b"366", &[b"*", b"End of NAMES list"]);
+            }
+            [raw] => {
+                if let Some(channel) = self.member_channel(key, raw) {
+                    self.names_reply(key, channel);
+                } else {
+                    self.reply(key, b"366", &[safe_target(raw), b"End of NAMES list"]);
+                }
+            }
+            _ => self.reply(key, b"461", &[b"NAMES", b"Invalid parameters"]),
+        }
+    }
+
+    fn mode(&self, key: &str, args: &[&[u8]]) {
+        let Some(&raw) = args.first() else {
+            self.reply(key, b"461", &[b"MODE", b"Not enough parameters"]);
+            return;
+        };
+        let Some(channel) = self.member_channel(key, raw) else {
+            self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
+            return;
+        };
+        if args.len() == 1 {
+            self.reply(key, b"324", &[channel.name.as_bytes(), b"+ns"]);
+        } else {
+            self.reply(
+                key,
+                b"482",
+                &[channel.name.as_bytes(), b"You're not channel operator"],
+            );
+        }
     }
 
     fn part(&mut self, key: &str, args: &[&[u8]]) {
@@ -382,6 +520,47 @@ mod tests {
         slow.enqueue(b"PING z\r\n");
         assert!(rx.try_recv().is_err());
     }
+    #[test]
+    fn aggregate_names_refuses_oversized_snapshot_before_enqueueing_rows() {
+        let (out, rx) = sync_channel(QUEUE_CAPACITY);
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut state = ChatState::default();
+        let channel_keys: BTreeSet<_> = (0..MAX_CHANNELS_PER_CLIENT)
+            .map(|index| format!("#channel{index}"))
+            .collect();
+        let member_keys: BTreeSet<_> = (0..16)
+            .map(|index| format!("member{index:02}{}", "x".repeat(22)))
+            .collect();
+        for nick in &member_keys {
+            state.users.insert(
+                nick.clone(),
+                User {
+                    nick: nick.clone(),
+                    channels: channel_keys.clone(),
+                    out: out.clone(),
+                    closed: closed.clone(),
+                },
+            );
+        }
+        for channel in &channel_keys {
+            state.channels.insert(
+                channel.clone(),
+                Channel {
+                    name: channel.clone(),
+                    members: member_keys.clone(),
+                    topic: None,
+                },
+            );
+        }
+        let first = member_keys.first().unwrap();
+        state.names(first, &[]);
+        let replies: Vec<_> = rx.try_iter().collect();
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].starts_with(b":irc.local 416 "));
+        assert!(replies[1].starts_with(b":irc.local 366 "));
+        assert!(!closed.load(Ordering::Acquire));
+    }
+
     #[test]
     fn full_target_queue_does_not_block_other_owner_and_cleanup_releases_membership() {
         let pool = Arc::new(Mutex::new(ChatState::default()));

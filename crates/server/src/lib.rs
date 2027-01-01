@@ -5,7 +5,7 @@ use i2pr_ircd_wire::{
 };
 mod chat;
 
-use chat::{ChatPool, ChatState, NickLease, QUEUE_CAPACITY};
+use chat::{ChatPool, ChatState, MAX_CHANNEL_NAME, MAX_TOPIC_LEN, NickLease, QUEUE_CAPACITY};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,10 +296,12 @@ fn welcome(
     numeric(
         stream,
         b"004",
-        &[nick, SERVER.as_bytes(), b"IRC", b"-", b"-"],
+        &[nick, SERVER.as_bytes(), b"IRC", b"-", b"ns"],
         limits,
         stop,
     )?;
+    let topic_len = format!("TOPICLEN={MAX_TOPIC_LEN}");
+    let channel_len = format!("CHANNELLEN={MAX_CHANNEL_NAME}");
     numeric(
         stream,
         b"005",
@@ -307,6 +309,9 @@ fn welcome(
             nick,
             b"CASEMAPPING=rfc1459",
             b"NICKLEN=30",
+            b"CHANTYPES=#",
+            channel_len.as_bytes(),
+            topic_len.as_bytes(),
             b"are supported",
         ],
         limits,
