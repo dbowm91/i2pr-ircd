@@ -247,11 +247,19 @@ impl DurableAccountOwner {
         Ok(result)
     }
 
-    pub fn register(&mut self, name: AccountName, password: &[u8]) -> Result<PrincipalId, DurableError> {
+    pub fn register(
+        &mut self,
+        name: AccountName,
+        password: &[u8],
+    ) -> Result<PrincipalId, DurableError> {
         self.transaction(|store| store.register(name, password))
     }
 
-    pub fn authenticate(&mut self, name: &AccountName, password: &[u8]) -> Result<PrincipalId, DurableError> {
+    pub fn authenticate(
+        &mut self,
+        name: &AccountName,
+        password: &[u8],
+    ) -> Result<PrincipalId, DurableError> {
         self.check()?;
         self.store.authenticate(name, password).map_err(Into::into)
     }
@@ -305,31 +313,58 @@ mod tests {
         let mut owner = DurableAccountOwner::initialize(&path, 2).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o700);
         for name in [LOCK, STATE] {
-            assert_eq!(fs::metadata(path.join(name)).unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(
+                fs::metadata(path.join(name)).unwrap().mode() & 0o7777,
+                0o600
+            );
         }
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::Busy)));
-        assert!(matches!(DurableAccountOwner::open(&fixture.0.join("./private"), 2), Err(DurableError::Busy)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::Busy)
+        ));
+        assert!(matches!(
+            DurableAccountOwner::open(&fixture.0.join("./private"), 2),
+            Err(DurableError::Busy)
+        ));
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "durable::tests::owner_child_probe", "--nocapture"])
+            .args([
+                "--exact",
+                "durable::tests::owner_child_probe",
+                "--nocapture",
+            ])
             .env("IRCD_TEST_LOCK_PATH", &path)
             .output()
             .unwrap();
         assert!(child.status.success());
         assert!(String::from_utf8_lossy(&child.stdout).contains("child owner refused"));
         let principal = owner.register(alice.clone(), FIRST).unwrap();
-        assert!(!fs::read(path.join(STATE)).unwrap().windows(FIRST.len()).any(|w| w == FIRST));
+        assert!(
+            !fs::read(path.join(STATE))
+                .unwrap()
+                .windows(FIRST.len())
+                .any(|w| w == FIRST)
+        );
         drop(owner);
         let mut owner = DurableAccountOwner::open(&path, 2).unwrap();
         assert_eq!(owner.authenticate(&alice, FIRST), Ok(principal));
         let before = fs::read(path.join(STATE)).unwrap();
-        assert_eq!(owner.change_password(&alice, FIRST, b"short"), Err(DurableError::Account(AccountError::InvalidPassword)));
+        assert_eq!(
+            owner.change_password(&alice, FIRST, b"short"),
+            Err(DurableError::Account(AccountError::InvalidPassword))
+        );
         assert_eq!(fs::read(path.join(STATE)).unwrap(), before);
         owner.change_password(&alice, FIRST, SECOND).unwrap();
         drop(owner);
         let mut owner = DurableAccountOwner::open(&path, 2).unwrap();
-        assert_eq!(owner.authenticate(&alice, FIRST), Err(DurableError::Account(AccountError::Denied)));
+        assert_eq!(
+            owner.authenticate(&alice, FIRST),
+            Err(DurableError::Account(AccountError::Denied))
+        );
         assert_eq!(owner.authenticate(&alice, SECOND), Ok(principal));
-        assert!(matches!(DurableAccountOwner::initialize(&path, 2), Err(DurableError::Io)));
+        assert!(matches!(
+            DurableAccountOwner::initialize(&path, 2),
+            Err(DurableError::Io)
+        ));
     }
 
     #[test]
@@ -353,22 +388,39 @@ mod tests {
         let good = fs::read(&state).unwrap();
         for len in [0, 2, good.len() - 1] {
             fs::write(&state, &good[..len]).unwrap();
-            assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::InvalidState)));
+            assert!(matches!(
+                DurableAccountOwner::open(&path, 2),
+                Err(DurableError::InvalidState)
+            ));
             assert_eq!(fs::read(&state).unwrap(), good[..len]);
         }
         let mut corrupt = good.clone();
         corrupt[0] ^= 1;
         fs::write(&state, &corrupt).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::InvalidState)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::InvalidState)
+        ));
         let mut bad = good[..good.len() - DIGEST_LEN].to_vec();
         bad[0] ^= 1;
         let digest = Sha256::digest(&bad);
         bad.extend_from_slice(&digest);
         fs::write(&state, bad).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::InvalidState)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::InvalidState)
+        ));
         fs::write(&state, &good).unwrap();
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path.join(PENDING)).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::Interrupted)));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(PENDING))
+            .unwrap();
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::Interrupted)
+        ));
         assert_eq!(fs::read(&state).unwrap(), good);
         fs::remove_file(path.join(PENDING)).unwrap();
         fs::remove_file(&state).unwrap();
@@ -383,27 +435,53 @@ mod tests {
         let mut owner = DurableAccountOwner::initialize(&path, 2).unwrap();
         let alias = fixture.0.join("alias");
         symlink(&path, &alias).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&alias, 2), Err(DurableError::UnsafePath)));
+        assert!(matches!(
+            DurableAccountOwner::open(&alias, 2),
+            Err(DurableError::UnsafePath)
+        ));
         fs::rename(path.join(LOCK), path.join("old-lock")).unwrap();
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path.join(LOCK)).unwrap();
-        assert_eq!(owner.authenticate(&AccountName::new("alice").unwrap(), FIRST), Err(DurableError::UnsafePath));
-        assert_eq!(owner.authenticate(&AccountName::new("alice").unwrap(), FIRST), Err(DurableError::Poisoned));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(LOCK))
+            .unwrap();
+        assert_eq!(
+            owner.authenticate(&AccountName::new("alice").unwrap(), FIRST),
+            Err(DurableError::UnsafePath)
+        );
+        assert_eq!(
+            owner.authenticate(&AccountName::new("alice").unwrap(), FIRST),
+            Err(DurableError::Poisoned)
+        );
         drop(owner);
         let state = path.join(STATE);
         fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::UnsafePath)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::UnsafePath)
+        ));
         fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
         let copy = fixture.0.join("hard");
         fs::hard_link(&state, &copy).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::UnsafePath)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::UnsafePath)
+        ));
         fs::remove_file(&copy).unwrap();
         fs::rename(&state, &copy).unwrap();
         symlink(&copy, &state).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::UnsafePath)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::UnsafePath)
+        ));
         fs::remove_file(&state).unwrap();
         fs::rename(&copy, &state).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(DurableAccountOwner::open(&path, 2), Err(DurableError::UnsafePath)));
+        assert!(matches!(
+            DurableAccountOwner::open(&path, 2),
+            Err(DurableError::UnsafePath)
+        ));
     }
 
     #[test]
@@ -412,10 +490,21 @@ mod tests {
         let path = fixture.store();
         let mut owner = DurableAccountOwner::initialize(&path, 2).unwrap();
         let before = fs::read(path.join(STATE)).unwrap();
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path.join(PENDING)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(PENDING))
+            .unwrap();
         let alice = AccountName::new("alice").unwrap();
-        assert_eq!(owner.register(alice.clone(), FIRST), Err(DurableError::Interrupted));
-        assert_eq!(owner.authenticate(&alice, FIRST), Err(DurableError::Poisoned));
+        assert_eq!(
+            owner.register(alice.clone(), FIRST),
+            Err(DurableError::Interrupted)
+        );
+        assert_eq!(
+            owner.authenticate(&alice, FIRST),
+            Err(DurableError::Poisoned)
+        );
         assert_eq!(fs::read(path.join(STATE)).unwrap(), before);
     }
 }
