@@ -12,7 +12,8 @@ fn nick_start(byte: u8) -> bool {
         )
 }
 
-fn valid_nick(bytes: &[u8]) -> bool {
+/// The exact nickname grammar used by registration.
+pub fn valid_nick(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= MAX_NICK
         && nick_start(bytes[0])

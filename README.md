@@ -9,8 +9,9 @@ Early development workspace:
 - `i2pr-ircd-wire`: bounded IRC framing and parsing, ordinary message encoding, and guest-mode registration.
 - `i2pr-ircd-server`: experimental standalone IPv4-loopback guest listener with bounded admission, deadlines, exclusive nickname ownership, local messaging and channels.
 - `ircd-network`: offline node-role, peer-link and single-authority ownership models.
+- `ircd-services`: offline credential-owner and persistence foundations, with protected account behavior exercised by server test fixtures.
 
-All crates forbid unsafe Rust. No I2P stream, TLS listener, account authentication, persistent store, services daemon, federation wire protocol or live interoperability is implemented yet. Do not expose the experimental listener through an external tunnel.
+All crates forbid unsafe Rust. The standalone listener is service-free; account authentication, persistent services and protected TLS ingress are not activated in the executable. No live I2P transport or federation wire protocol is implemented. Do not expose the experimental listener through an external tunnel.
 
 ## Run locally
 
@@ -34,5 +35,6 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 - [Client wire and registration](docs/client-wire.md)
 - [Standalone listener](docs/standalone-listener.md)
 - [Node roles and service authority](docs/network-authority.md)
+- [Integrated service policy](docs/service-policy.md)
 
 Apache-2.0; see [LICENSE](LICENSE).

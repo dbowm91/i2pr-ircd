@@ -389,9 +389,14 @@ use i2pr_ircd_wire::{Action, Direction, Framer, RegistrationOutcome, Session, pa
 use ircd_services::worker::{CredentialWorker, Ticket};
 use ircd_services::{AccountName, AccountStore};
 
+use crate::service_policy::{
+    OwnerAvailability, ServiceConfig, ServiceKind, ServiceRegistry, ServiceRoute,
+};
+
 /// Isolated test driver owns the completed transport and its one SASL state.
 /// The fixture exercises proof-bound credential mutation without enabling production services.
 struct ProtectedSession {
+    registry: ServiceRegistry,
     stream: ProtectedClient,
     sasl: SaslSession,
     registration: Session,
@@ -399,8 +404,14 @@ struct ProtectedSession {
 }
 
 impl ProtectedSession {
-    fn new(stream: ProtectedClient, owner: Arc<CredentialWorker>) -> Self {
+    fn new(
+        stream: ProtectedClient,
+        owner: Arc<CredentialWorker>,
+        registry: ServiceRegistry,
+    ) -> Self {
+        assert!(registry.protected_sasl());
         Self {
+            registry,
             stream,
             sasl: SaslSession::new(owner),
             registration: Session::new(),
@@ -429,12 +440,21 @@ impl ProtectedSession {
             else {
                 continue;
             };
-            // Observe before polling health to exercise the action boundary
-            // even when the local 901 notification has not yet been produced.
-            if self.registration.is_registered()
-                && message.is_command(b"PRIVMSG")
-                && message.params() == [b"NickServ".as_slice(), b"STATUS".as_slice()]
+            let service_body = match self
+                .registry
+                .route(&message, self.registration.is_registered())
             {
+                ServiceRoute::Request {
+                    service: ServiceKind::NickServ,
+                    body,
+                } => Some(body),
+                ServiceRoute::Ordinary => None,
+                ServiceRoute::Request { .. } | ServiceRoute::Refused => {
+                    return Err(io::Error::other("unsupported service route"));
+                }
+            };
+            // Observe before polling health, including before a pending 901.
+            if service_body == Some(b"STATUS".as_slice()) {
                 self.stream.stream.sock.remaining()?;
                 let current = self.sasl.observe_current(
                     (Instant::now() + Duration::from_secs(5)).min(self.stream.stream.sock.deadline),
@@ -464,12 +484,8 @@ impl ProtectedSession {
                 )?;
                 continue;
             }
-            if self.registration.is_registered()
-                && message.is_command(b"PRIVMSG")
-                && message.params().len() == 2
-                && message.params()[0].eq_ignore_ascii_case(b"NickServ")
-            {
-                let mut words = message.params()[1].split(|byte| *byte == b' ');
+            if let Some(body) = service_body {
+                let mut words = body.split(|byte| *byte == b' ');
                 if words
                     .next()
                     .is_some_and(|word| word.eq_ignore_ascii_case(b"SET"))
@@ -527,6 +543,7 @@ impl ProtectedSession {
                     )?;
                     continue;
                 }
+                return Err(io::Error::other("unsupported service command"));
             }
             self.sasl.poll(
                 &mut SaslOutput::Protected(&mut self.stream),
@@ -563,18 +580,31 @@ impl ProtectedSession {
                     return Ok(());
                 }
                 Action::Register(request) => {
-                    assert!(matches!(
-                        self.registration
-                            .resolve_registration(request.attempt(), true)
-                            .unwrap(),
-                        RegistrationOutcome::Accepted
-                    ));
-                    let line = format!(
-                        ":irc.local 001 {} :fixture registered\r\n",
-                        request.nickname()
-                    );
-                    self.stream
-                        .send_bounded(line.as_bytes(), self.limits.write_timeout, &stop)?;
+                    let permitted = !self.registry.is_reserved_nick(request.nickname());
+                    match self
+                        .registration
+                        .resolve_registration(request.attempt(), permitted)
+                        .unwrap()
+                    {
+                        RegistrationOutcome::Accepted => {
+                            let line = format!(
+                                ":irc.local 001 {} :fixture registered\r\n",
+                                request.nickname()
+                            );
+                            self.stream.send_bounded(
+                                line.as_bytes(),
+                                self.limits.write_timeout,
+                                &stop,
+                            )?;
+                        }
+                        RegistrationOutcome::Rejected(reply) => {
+                            let line = reply
+                                .encode(SERVER, self.registration.nickname())
+                                .map_err(|_| io::Error::other("invalid reply"))?;
+                            self.stream
+                                .send_bounded(&line, self.limits.write_timeout, &stop)?;
+                        }
+                    }
                 }
                 Action::Reply(reply) => {
                     let line = reply
@@ -609,6 +639,20 @@ type FixtureClient = std::io::BufReader<StreamOwned<ClientConnection, DeadlineSo
 fn start_protected_session(
     owner: Arc<CredentialWorker>,
 ) -> (FixtureClient, thread::JoinHandle<io::Result<()>>) {
+    start_protected_session_named(owner, ServiceKind::NickServ.conventional_name())
+}
+
+fn start_protected_session_named(
+    owner: Arc<CredentialWorker>,
+    name: &str,
+) -> (FixtureClient, thread::JoinHandle<io::Result<()>>) {
+    let mut config = ServiceConfig::default();
+    config.enable(ServiceKind::NickServ, name).unwrap();
+    config.set_protected_sasl(true);
+    let mut availability = OwnerAvailability::default();
+    availability.report_protected_accounts(true);
+    availability.report_service(ServiceKind::NickServ, true);
+    let registry = ServiceRegistry::resolve(&config, availability).unwrap();
     let (acceptor, cert) = fixture();
     let listener = listener();
     let address = listener.local_addr().unwrap();
@@ -619,7 +663,7 @@ fn start_protected_session(
             Instant::now() + Duration::from_secs(60),
             Arc::new(AtomicBool::new(false)),
         )?;
-        ProtectedSession::new(stream, owner).serve()
+        ProtectedSession::new(stream, owner, registry).serve()
     });
     let mut stream = client(
         TcpStream::connect(address).unwrap(),
@@ -908,4 +952,54 @@ fn protected_password_change_is_durable_after_reopen() {
             .authenticate(&AccountName::new("bob").unwrap(), FIXTURE_PASSWORD)
             .is_ok()
     );
+}
+
+#[test]
+fn named_service_reserves_only_its_alias_and_keeps_owner_authorization() {
+    let _credential_fixture = crate::credential_fixture_guard();
+    let owner = Arc::new(CredentialWorker::memory(AccountStore::new(1).unwrap(), 4, 1).unwrap());
+    wait_for_fixture(
+        owner
+            .try_register(AccountName::new("alice").unwrap(), FIXTURE_PASSWORD)
+            .unwrap(),
+    );
+
+    let (mut guest, guest_server) = start_protected_session_named(owner.clone(), "Accounts[");
+    send_fixture(&mut guest, b"NICK accounts{\r\nUSER user 0 * :fixture\r\n");
+    assert_eq!(
+        line_fixture(&mut guest),
+        ":irc.local 433 * accounts{ :Nickname is already in use\r\n"
+    );
+    send_fixture(&mut guest, b"NICK NickServ\r\n");
+    assert_eq!(
+        line_fixture(&mut guest),
+        ":irc.local 001 NickServ :fixture registered\r\n"
+    );
+    send_fixture(&mut guest, b"PRIVMSG ACCOUNTS{ :STATUS\r\n");
+    assert_eq!(
+        line_fixture(&mut guest),
+        ":irc.local NOTICE NickServ :fixture denied\r\n"
+    );
+    close_fixture(guest, guest_server);
+
+    let (mut authenticated, authenticated_server) =
+        start_protected_session_named(owner.clone(), "Accounts[");
+    fixture_login(&mut authenticated, FIXTURE_PASSWORD);
+    send_fixture(&mut authenticated, b"PRIVMSG accounts{ :STATUS\r\n");
+    assert_eq!(
+        line_fixture(&mut authenticated),
+        ":irc.local NOTICE Owner :fixture current\r\n"
+    );
+    close_fixture(authenticated, authenticated_server);
+
+    let (mut malformed, malformed_server) = start_protected_session_named(owner, "Accounts[");
+    send_fixture(&mut malformed, b"NICK Owner\r\nUSER user 0 * :fixture\r\n");
+    assert_eq!(
+        line_fixture(&mut malformed),
+        ":irc.local 001 Owner :fixture registered\r\n"
+    );
+    send_fixture(&mut malformed, b"PRIVMSG Other,accounts{ :STATUS\r\n");
+    let error = malformed_server.join().unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "unsupported service route");
+    assert!(malformed.get_mut().read(&mut [0]).is_err());
 }
