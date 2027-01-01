@@ -4,6 +4,8 @@ use i2pr_ircd_wire::{
     Action, Direction, Framer, RegistrationOutcome, Session, encode_server_line, parse_line,
 };
 mod chat;
+#[cfg(test)]
+mod sasl;
 
 use chat::{ChatPool, ChatState, MAX_CHANNEL_NAME, MAX_TOPIC_LEN, NickLease, QUEUE_CAPACITY};
 use std::io::{self, Read, Write};
@@ -78,6 +80,12 @@ impl Limits {
     }
 }
 
+#[derive(Clone, Default)]
+struct AccountMode {
+    #[cfg(test)]
+    owner: Option<Arc<ircd_services::worker::CredentialWorker>>,
+}
+
 pub struct Server {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -86,6 +94,10 @@ pub struct Server {
 
 impl Server {
     pub fn bind(port: u16, limits: Limits) -> io::Result<Self> {
+        Self::bind_inner(port, limits, AccountMode::default())
+    }
+
+    fn bind_inner(port: u16, limits: Limits, accounts: AccountMode) -> io::Result<Self> {
         let limits = limits.validate()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
@@ -94,7 +106,7 @@ impl Server {
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("irc-listener".into())
-            .spawn(move || accept_loop(listener, limits, worker_stop))?;
+            .spawn(move || accept_loop(listener, limits, worker_stop, accounts))?;
         Ok(Self {
             address,
             stop,
@@ -132,7 +144,12 @@ impl Drop for Server {
     }
 }
 
-fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn accept_loop(
+    listener: TcpListener,
+    limits: Limits,
+    stop: Arc<AtomicBool>,
+    accounts: AccountMode,
+) -> io::Result<()> {
     let nicks = Arc::new(Mutex::new(ChatState::default()));
     let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(limits.max_clients);
     let outcome = loop {
@@ -157,6 +174,7 @@ fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> 
                 let accepted = Instant::now();
                 let pool = nicks.clone();
                 let halt = stop.clone();
+                let accounts = accounts.clone();
                 if let Ok(worker) =
                     thread::Builder::new()
                         .name("irc-client".into())
@@ -168,6 +186,7 @@ fn accept_loop(listener: TcpListener, limits: Limits, stop: Arc<AtomicBool>) -> 
                                 pool,
                                 halt,
                                 accepted,
+                                accounts,
                             );
                         })
                 {
@@ -333,6 +352,7 @@ fn serve(
     pool: ChatPool,
     stop: Arc<AtomicBool>,
     accepted: Instant,
+    _accounts: AccountMode,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
@@ -341,6 +361,11 @@ fn serve(
     let mut lease: Option<NickLease> = None;
     let (out, received) = sync_channel(QUEUE_CAPACITY);
     let closed = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let mut sasl = _accounts.owner.map(sasl::SaslSession::new);
+    #[cfg(test)]
+    let mut input = zeroize::Zeroizing::new([0u8; 4096]);
+    #[cfg(not(test))]
     let mut input = [0u8; 4096];
     let mut last_read = accepted;
     let registration_deadline = accepted + limits.registration_timeout;
@@ -362,8 +387,12 @@ fn serve(
         if wait.is_zero() || stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        #[cfg(test)]
+        if let Some(sasl) = &mut sasl {
+            sasl.poll(&mut stream, &session, limits, &stop)?;
+        }
         stream.set_read_timeout(Some(wait.min(POLL)))?;
-        let count = match stream.read(&mut input) {
+        let count = match stream.read(&mut input[..]) {
             Ok(0) => return Ok(()),
             Ok(count) => count,
             Err(error) if retryable(&error) => continue,
@@ -391,11 +420,19 @@ fn serve(
                 Err(_) => return Ok(()),
             };
             frame_start = None;
+            #[cfg(test)]
+            let line = zeroize::Zeroizing::new(line);
             let message = match parse_line(&line, Direction::Client) {
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(_) => return Ok(()),
             };
+            #[cfg(test)]
+            if let Some(sasl) = &mut sasl
+                && sasl.handle(&mut stream, &mut session, &message, limits, &stop)?
+            {
+                continue;
+            }
             match session.handle(&message) {
                 Action::None => {}
                 Action::Close => return Ok(()),

@@ -165,6 +165,7 @@ struct State {
     proofs: Vec<Weak<SessionState>>,
     session_limit: usize,
     unavailable: bool,
+    available: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -210,6 +211,7 @@ impl State {
         };
         if severe {
             self.unavailable = true;
+            self.available.store(false, Ordering::Release);
             self.invalidate(None);
         }
         result
@@ -277,6 +279,7 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.available.store(false, Ordering::Release);
         self.invalidate(None);
     }
 }
@@ -288,6 +291,7 @@ type Job = Box<dyn FnOnce(&mut State, bool) + Send>;
 pub struct CredentialWorker {
     sender: Option<SyncSender<Job>>,
     stopping: Arc<AtomicBool>,
+    available: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
 }
 
@@ -312,6 +316,8 @@ impl CredentialWorker {
         let (sender, receiver) = mpsc::sync_channel::<Job>(queue);
         let stopping = Arc::new(AtomicBool::new(false));
         let flag = stopping.clone();
+        let available = Arc::new(AtomicBool::new(true));
+        let health = available.clone();
         let owner = thread::Builder::new()
             .name("ircd-credentials".to_owned())
             .spawn(move || {
@@ -320,6 +326,7 @@ impl CredentialWorker {
                     proofs: Vec::with_capacity(sessions),
                     session_limit: sessions,
                     unavailable: false,
+                    available: health,
                     stopping: flag.clone(),
                 };
                 while let Ok(job) = receiver.recv() {
@@ -330,8 +337,14 @@ impl CredentialWorker {
         Ok(Self {
             sender: Some(sender),
             stopping,
+            available,
             owner: Some(owner),
         })
+    }
+
+    /// Current owner health; admission can still race a later failure.
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire)
     }
 
     fn submit<T: Send + 'static>(
@@ -660,6 +673,7 @@ mod tests {
             Err(WorkerError::Durable(DurableError::Interrupted))
         ));
         assert!(!proof.is_current());
+        assert!(!worker.is_available());
         assert!(matches!(
             wait(worker.try_validate(&proof).unwrap()),
             Err(WorkerError::Closed)

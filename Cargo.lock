@@ -161,7 +161,10 @@ dependencies = [
 name = "i2pr-ircd-server"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "i2pr-ircd-wire",
+ "ircd-services",
+ "zeroize",
 ]
 
 [[package]]
