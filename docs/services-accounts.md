@@ -128,3 +128,33 @@ The fixture exercises [IRCv3 SASL 3.1](https://ircv3.net/specs/extensions/sasl-3
 The server crate's separate test-only sealed TLS 1.3 ingress fixture accepts a concrete TCP socket only after a completed rustls handshake, with a newly generated private identity parsed by released eggnet-tls 0.2.7, using its strict hybrid TLS 1.3 client/server builders. Both peers must negotiate X25519MLKEM768, without resumption or early data. The independent client validates the explicit certificate trust anchor and server name. The transport owns the socket and applies one absolute deadline and cancellation to handshake and application I/O; plaintext, invalid trust/name, stalled and canceled handshakes cannot produce a protected stream. This does not expose SASL, accept real credentials, change the public listener, qualify a production TLS endpoint or claim full PQ certificate/signature or CNSA compliance. The server-side certificate is not a client identity proof; separate account authorization remains necessary.
 
 The I2PR managed app SDK is not currently available from crates.io. The supplied generic router stream API requires caller trust, not cryptographic proof of client-channel confidentiality. An independently qualified private router-owned ingress may later provide a separate sealed protection type without requiring TLS inside I2P. Ordinary loopback and generic Read/Write cannot confer that authority.
+
+### Protected SASL ownership fixture
+
+The protected client fixture also drives the same test-only SASL state
+machine and real IRC CAP/AUTHENTICATE lines over the sealed TLS stream.
+One fixture session owns that concrete stream, its registration state and
+its nonserializable proof. No generic I/O object, nickname, TLS server
+certificate or cached account principal is accepted as an account proof.
+
+A deliberately read-only fixture observation uses a registered connection's
+`PRIVMSG NickServ :STATUS` to request a synthetic current/denied NOTICE.
+This is not an implementation of NickServ STATUS or a supported wire API.
+The observer submits the actual connection's proof to the bounded credential
+owner for serialized membership validation, checks the current proof and
+owner health after result receipt, and refuses missing, stopped, timed-out
+or revoked proofs. It returns no reusable principal or authorization token.
+The observation is not a lock or a transaction spanning future mutations;
+real state-changing services must validate and commit in one appropriate
+owner boundary. This test driver waits within a bounded deadline for its
+synthetic observations; the deployed listener has not acquired such a
+blocking path.
+
+The test uses a one-proof budget, actual TLS and registration/authentication
+frames, another independently protected connection with no proof, password
+rotation before the notification poll, repeated denial and new authentication
+after close. Its independent sessions deliberately allow the same fixture
+nickname to demonstrate that a nickname is not the account credential;
+global nickname ownership is not tested by this driver. No real credentials,
+public listener options, account-changing wire services, I2P traffic or
+production authorization are added. The default listener still refuses SASL.

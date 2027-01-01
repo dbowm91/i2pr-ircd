@@ -391,7 +391,12 @@ fn serve(
         }
         #[cfg(test)]
         if let Some(sasl) = &mut sasl {
-            sasl.poll(&mut stream, &session, limits, &stop)?;
+            sasl.poll(
+                &mut sasl::SaslOutput::PlainFixture(&mut stream),
+                &session,
+                limits,
+                &stop,
+            )?;
         }
         stream.set_read_timeout(Some(wait.min(POLL)))?;
         let count = match stream.read(&mut input[..]) {
@@ -431,7 +436,13 @@ fn serve(
             };
             #[cfg(test)]
             if let Some(sasl) = &mut sasl
-                && sasl.handle(&mut stream, &mut session, &message, limits, &stop)?
+                && sasl.handle(
+                    &mut sasl::SaslOutput::PlainFixture(&mut stream),
+                    &mut session,
+                    &message,
+                    limits,
+                    &stop,
+                )?
             {
                 continue;
             }

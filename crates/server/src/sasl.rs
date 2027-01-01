@@ -1,6 +1,7 @@
 //! Synthetic loopback qualification only; PLAIN needs a protected transport.
 
-use super::{Limits, SERVER, numeric};
+use super::protected_ingress::ProtectedClient;
+use super::{Limits, SERVER};
 use base64ct::{Base64, Encoding};
 use i2pr_ircd_wire::{Action, Message, Reply, Session};
 use ircd_services::AccountName;
@@ -8,8 +9,42 @@ use ircd_services::worker::{CredentialWorker, SessionProof, Ticket};
 use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+/// Explicit concrete fixture transports; the plaintext arm retains only the
+/// existing synthetic protocol tests and confers no protected authority.
+pub(super) enum SaslOutput<'a> {
+    PlainFixture(&'a mut TcpStream),
+    Protected(&'a mut ProtectedClient),
+}
+
+impl SaslOutput<'_> {
+    pub(super) fn send(
+        &mut self,
+        bytes: &[u8],
+        limit: Duration,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        match self {
+            Self::PlainFixture(stream) => super::send(stream, bytes, limit, stop),
+            Self::Protected(stream) => stream.send_bounded(bytes, limit, stop),
+        }
+    }
+}
+
+fn numeric(
+    stream: &mut SaslOutput<'_>,
+    code: &[u8],
+    args: &[&[u8]],
+    limits: Limits,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let bytes = i2pr_ircd_wire::encode_server_line(Some(SERVER.as_bytes()), code, args)
+        .map_err(|_| io::Error::other("invalid output"))?;
+    stream.send(&bytes, limits.write_timeout, stop)
+}
 
 const MAX_ENCODED: usize = 1440;
 const CHUNK_MAX: usize = 400;
@@ -47,12 +82,45 @@ impl SaslSession {
         }
     }
 
+    pub(super) fn pending(&self) -> bool {
+        matches!(self.exchange, Exchange::Pending(..))
+    }
+
+    /// A bounded read-only ownership observation; success is not a reusable
+    /// authorization token or permission to mutate later.
+    pub(super) fn observe_current(&self, deadline: Instant, stop: &AtomicBool) -> bool {
+        let Some((_, proof)) = &self.proof else {
+            return false;
+        };
+        if !self.available || !proof.is_current() {
+            return false;
+        }
+        let Ok(ticket) = self.owner.try_validate(proof) else {
+            return false;
+        };
+        loop {
+            if stop.load(Ordering::Acquire) || Instant::now() >= deadline || !proof.is_current() {
+                return false;
+            }
+            match ticket.try_result() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(Some(Ok(_))) => {
+                    return proof.is_current()
+                        && self.owner.is_available()
+                        && !stop.load(Ordering::Acquire)
+                        && Instant::now() < deadline;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn nick(session: &Session) -> &[u8] {
         session.nickname().unwrap_or("*").as_bytes()
     }
 
     fn reply(
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         code: &[u8],
         text: &[u8],
@@ -63,7 +131,7 @@ impl SaslSession {
     }
 
     fn cap(
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         sub: &[u8],
         value: &[u8],
@@ -81,7 +149,7 @@ impl SaslSession {
 
     fn abort(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         limits: Limits,
         stop: &AtomicBool,
@@ -103,7 +171,7 @@ impl SaslSession {
 
     pub(super) fn poll(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         limits: Limits,
         stop: &AtomicBool,
@@ -180,7 +248,7 @@ impl SaslSession {
     fn poll_health(
         &mut self,
         observed_available: bool,
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         limits: Limits,
         stop: &AtomicBool,
@@ -218,7 +286,7 @@ impl SaslSession {
 
     pub(super) fn handle(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &mut Session,
         message: &Message<'_>,
         limits: Limits,
@@ -317,7 +385,7 @@ impl SaslSession {
                 let bytes = reply
                     .encode(SERVER, session.nickname())
                     .map_err(|_| io::Error::other("invalid output"))?;
-                super::send(stream, &bytes, limits.write_timeout, stop)?;
+                stream.send(&bytes, limits.write_timeout, stop)?;
             }
             _ => return Err(io::Error::other("unexpected CAP state")),
         }
@@ -326,7 +394,7 @@ impl SaslSession {
 
     fn authenticate(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut SaslOutput<'_>,
         session: &Session,
         params: &[&[u8]],
         limits: Limits,
@@ -829,7 +897,7 @@ mod tests {
         state
             .poll_health(
                 false,
-                &mut stream,
+                &mut SaslOutput::PlainFixture(&mut stream),
                 &session,
                 Limits::default(),
                 &AtomicBool::new(false),
