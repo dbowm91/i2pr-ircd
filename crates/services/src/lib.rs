@@ -2,6 +2,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod durable;
+pub mod worker;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use ircd_network::PrincipalId;
@@ -240,14 +241,24 @@ impl AccountStore {
         current: &[u8],
         replacement: &[u8],
     ) -> Result<(), AccountError> {
-        self.authenticate(name, current)?;
+        self.change_password_with_principal(name, current, replacement)
+            .map(|_| ())
+    }
+
+    pub(crate) fn change_password_with_principal(
+        &mut self,
+        name: &AccountName,
+        current: &[u8],
+        replacement: &[u8],
+    ) -> Result<PrincipalId, AccountError> {
+        let principal = self.authenticate(name, current)?;
         let credential = Credential::new(replacement)?;
         let record = self
             .accounts
             .get_mut(name)
             .ok_or(AccountError::Unavailable)?;
         record.credential = credential;
-        Ok(())
+        Ok(principal)
     }
 
     pub fn snapshot(&self) -> AccountSnapshot {
