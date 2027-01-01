@@ -17,3 +17,6 @@ i2pr-ircd-wire = { path = "../wire" }
 base64ct = { version = "=1.8.3", default-features = false }
 ircd-services = { path = "../services" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+eggnet-tls = { version = "=0.2.7", default-features = false, features = ["pqc"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }

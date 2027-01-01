@@ -5,6 +5,8 @@ use i2pr_ircd_wire::{
 };
 mod chat;
 #[cfg(test)]
+mod protected_ingress;
+#[cfg(test)]
 mod sasl;
 
 use chat::{ChatPool, ChatState, MAX_CHANNEL_NAME, MAX_TOPIC_LEN, NickLease, QUEUE_CAPACITY};
