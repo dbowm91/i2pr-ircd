@@ -282,26 +282,35 @@ mod tests {
     const FIRST: &[u8] = b"fixture-password-001";
     const SECOND: &[u8] = b"fixture-password-002";
 
-    struct Fixture(PathBuf);
+    static FIXTURE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Fixture {
+        path: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl Fixture {
         fn new() -> Self {
+            let guard = FIXTURE_SERIAL.lock().unwrap();
             let mut nonce = [0u8; 16];
             getrandom::fill(&mut nonce).unwrap();
             let name = format!("ircd-account-test-{:032x}", u128::from_be_bytes(nonce));
             let path = std::env::temp_dir().join(name);
             DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            Self {
+                path,
+                _guard: guard,
+            }
         }
 
         fn store(&self) -> PathBuf {
-            self.0.join("private")
+            self.path.join("private")
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -323,7 +332,7 @@ mod tests {
             Err(DurableError::Busy)
         ));
         assert!(matches!(
-            DurableAccountOwner::open(&fixture.0.join("./private"), 2),
+            DurableAccountOwner::open(&fixture.path.join("./private"), 2),
             Err(DurableError::Busy)
         ));
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -388,10 +397,8 @@ mod tests {
         let good = fs::read(&state).unwrap();
         for len in [0, 2, good.len() - 1] {
             fs::write(&state, &good[..len]).unwrap();
-            assert!(matches!(
-                DurableAccountOwner::open(&path, 2),
-                Err(DurableError::InvalidState)
-            ));
+            let error = DurableAccountOwner::open(&path, 2).err();
+            assert_eq!(error, Some(DurableError::InvalidState), "length {len}");
             assert_eq!(fs::read(&state).unwrap(), good[..len]);
         }
         let mut corrupt = good.clone();
@@ -433,7 +440,7 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.store();
         let mut owner = DurableAccountOwner::initialize(&path, 2).unwrap();
-        let alias = fixture.0.join("alias");
+        let alias = fixture.path.join("alias");
         symlink(&path, &alias).unwrap();
         assert!(matches!(
             DurableAccountOwner::open(&alias, 2),
@@ -462,7 +469,7 @@ mod tests {
             Err(DurableError::UnsafePath)
         ));
         fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
-        let copy = fixture.0.join("hard");
+        let copy = fixture.path.join("hard");
         fs::hard_link(&state, &copy).unwrap();
         assert!(matches!(
             DurableAccountOwner::open(&path, 2),
