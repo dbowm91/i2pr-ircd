@@ -158,6 +158,25 @@ impl Backend {
                 .map_err(Into::into),
         }
     }
+
+    fn rotate_authorized(
+        &mut self,
+        name: &AccountName,
+        principal: PrincipalId,
+        current: &[u8],
+        replacement: &[u8],
+        still_authorized: impl Fn() -> bool,
+    ) -> Result<PrincipalId, WorkerError> {
+        match self {
+            Self::Memory(owner) => owner
+                .change_password_authorized(name, principal, current, replacement, still_authorized)
+                .map_err(Into::into),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Durable(owner) => owner
+                .change_password_authorized(name, principal, current, replacement, still_authorized)
+                .map_err(Into::into),
+        }
+    }
 }
 
 struct State {
@@ -256,6 +275,24 @@ impl State {
     ) -> Result<(), WorkerError> {
         self.check()?;
         let result = self.backend.rotate(name, current, replacement);
+        let principal = self.inspect(result)?;
+        self.invalidate(Some(principal));
+        Ok(())
+    }
+
+    fn rotate_authorized(
+        &mut self,
+        proof: &Arc<SessionState>,
+        name: &AccountName,
+        current: &[u8],
+        replacement: &[u8],
+    ) -> Result<(), WorkerError> {
+        let principal = self.validate(proof)?;
+        let still_authorized =
+            || proof.current.load(Ordering::Acquire) && !proof.stopping.load(Ordering::Acquire);
+        let result =
+            self.backend
+                .rotate_authorized(name, principal, current, replacement, still_authorized);
         let principal = self.inspect(result)?;
         self.invalidate(Some(principal));
         Ok(())
@@ -424,6 +461,27 @@ impl CredentialWorker {
         self.submit(move |owner| owner.rotate(&name, &current, &replacement))
     }
 
+    /// Authorize and change only the proof's own account in the same owner job.
+    /// A canceled in-flight ticket does not establish rollback after mutation admission.
+    pub fn try_rotate_authorized(
+        &self,
+        proof: &SessionProof,
+        name: AccountName,
+        current: &[u8],
+        replacement: &[u8],
+    ) -> Result<Ticket<()>, WorkerError> {
+        if !valid_password(current) {
+            return Err(AccountError::Denied.into());
+        }
+        if !valid_password(replacement) {
+            return Err(AccountError::InvalidPassword.into());
+        }
+        let proof = proof.0.clone();
+        let current = Zeroizing::new(current.to_vec());
+        let replacement = Zeroizing::new(replacement.to_vec());
+        self.submit(move |owner| owner.rotate_authorized(&proof, &name, &current, &replacement))
+    }
+
     /// Checks owner membership; a delayed result is not a bearer authorization.
     pub fn try_validate(&self, proof: &SessionProof) -> Result<Ticket<PrincipalId>, WorkerError> {
         let proof = proof.0.clone();
@@ -555,6 +613,14 @@ mod tests {
             wait(other.try_validate(&proof).unwrap()),
             Err(AccountError::Denied.into())
         );
+        assert_eq!(
+            wait(
+                other
+                    .try_rotate_authorized(&proof, name("alice"), FIRST, SECOND)
+                    .unwrap()
+            ),
+            Err(AccountError::Denied.into())
+        );
         assert!(matches!(
             wait(worker.try_authenticate(name("alice"), FIRST).unwrap()),
             Err(WorkerError::Busy)
@@ -570,6 +636,69 @@ mod tests {
         drop(worker);
         assert!(!proof.is_current());
         other.shutdown().unwrap();
+    }
+
+    #[test]
+    fn queued_proof_bound_rotation_rechecks_owner_after_revocation() {
+        const THIRD: &[u8] = b"fixture-password-003";
+        let worker = CredentialWorker::memory(AccountStore::new(1).unwrap(), 2, 1).unwrap();
+        wait(worker.try_register(name("alice"), FIRST).unwrap()).unwrap();
+        let proof = wait(worker.try_authenticate(name("alice"), FIRST).unwrap()).unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let held = worker
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let admin_rotation = worker.try_rotate(name("alice"), FIRST, SECOND).unwrap();
+        // The old proof still appears current while both jobs wait.
+        assert!(proof.is_current());
+        let queued = worker
+            .try_rotate_authorized(&proof, name("alice"), SECOND, THIRD)
+            .unwrap();
+        assert!(matches!(
+            worker.try_rotate_authorized(&proof, name("alice"), SECOND, THIRD),
+            Err(WorkerError::Busy)
+        ));
+        release_tx.send(()).unwrap();
+        wait(held).unwrap();
+        wait(admin_rotation).unwrap();
+        assert_eq!(wait(queued), Err(AccountError::Denied.into()));
+        assert!(!proof.is_current());
+        let fresh = wait(worker.try_authenticate(name("alice"), SECOND).unwrap()).unwrap();
+        assert!(wait(worker.try_validate(&fresh).unwrap()).is_ok());
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let held = worker
+            .submit(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let queued = worker
+            .try_rotate_authorized(&fresh, name("alice"), SECOND, THIRD)
+            .unwrap();
+        drop(fresh);
+        release_tx.send(()).unwrap();
+        wait(held).unwrap();
+        assert_eq!(wait(queued), Err(AccountError::Denied.into()));
+        let fresh = wait(worker.try_authenticate(name("alice"), SECOND).unwrap()).unwrap();
+        wait(
+            worker
+                .try_rotate_authorized(&fresh, name("alice"), SECOND, THIRD)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!fresh.is_current());
+        assert!(wait(worker.try_authenticate(name("alice"), THIRD).unwrap()).is_ok());
+        worker.shutdown().unwrap();
     }
 
     #[test]

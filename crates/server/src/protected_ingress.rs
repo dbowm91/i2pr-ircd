@@ -383,14 +383,14 @@ fn trusted_classical_only_client_cannot_downgrade_hybrid_ingress() {
     owner.join().unwrap();
 }
 
-use crate::sasl::{SaslOutput, SaslSession};
+use crate::sasl::{RotationOutcome, SaslOutput, SaslSession};
 use crate::{Limits, SERVER};
 use i2pr_ircd_wire::{Action, Direction, Framer, RegistrationOutcome, Session, parse_line};
 use ircd_services::worker::{CredentialWorker, Ticket};
 use ircd_services::{AccountName, AccountStore};
 
 /// Isolated test driver owns the completed transport and its one SASL state.
-/// It only observes account ownership, never changes an account or privilege.
+/// The fixture exercises proof-bound credential mutation without enabling production services.
 struct ProtectedSession {
     stream: ProtectedClient,
     sasl: SaslSession,
@@ -464,6 +464,70 @@ impl ProtectedSession {
                 )?;
                 continue;
             }
+            if self.registration.is_registered()
+                && message.is_command(b"PRIVMSG")
+                && message.params().len() == 2
+                && message.params()[0].eq_ignore_ascii_case(b"NickServ")
+            {
+                let mut words = message.params()[1].split(|byte| *byte == b' ');
+                if words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"SET"))
+                {
+                    let outcome = match (
+                        words.next(),
+                        words.next(),
+                        words.next(),
+                        words.next(),
+                        words.next(),
+                    ) {
+                        (Some(action), Some(name), Some(current), Some(replacement), None)
+                            if action.eq_ignore_ascii_case(b"PASSWORD")
+                                && current.iter().all(u8::is_ascii_graphic)
+                                && replacement.iter().all(u8::is_ascii_graphic) =>
+                        {
+                            match std::str::from_utf8(name)
+                                .ok()
+                                .and_then(|name| AccountName::new(name).ok())
+                            {
+                                Some(name) => self.sasl.rotate_current(
+                                    name,
+                                    current,
+                                    replacement,
+                                    (Instant::now() + Duration::from_secs(15))
+                                        .min(self.stream.stream.sock.deadline),
+                                    &stop,
+                                ),
+                                None => RotationOutcome::Denied,
+                            }
+                        }
+                        _ => RotationOutcome::Denied,
+                    };
+                    self.stream.stream.sock.remaining()?;
+                    let text = match outcome {
+                        RotationOutcome::Applied => b"fixture password changed".as_slice(),
+                        RotationOutcome::Denied => b"fixture password change denied".as_slice(),
+                        RotationOutcome::Unknown => {
+                            b"fixture password change outcome unknown".as_slice()
+                        }
+                    };
+                    let response = i2pr_ircd_wire::encode_server_line(
+                        Some(SERVER.as_bytes()),
+                        b"NOTICE",
+                        &[self.registration.nickname().unwrap().as_bytes(), text],
+                    )
+                    .map_err(|_| io::Error::other("invalid reply"))?;
+                    self.stream
+                        .send_bounded(&response, self.limits.write_timeout, &stop)?;
+                    self.sasl.poll(
+                        &mut SaslOutput::Protected(&mut self.stream),
+                        &self.registration,
+                        self.limits,
+                        &stop,
+                    )?;
+                    continue;
+                }
+            }
             self.sasl.poll(
                 &mut SaslOutput::Protected(&mut self.stream),
                 &self.registration,
@@ -527,6 +591,7 @@ impl ProtectedSession {
 
 const FIXTURE_PASSWORD: &[u8] = b"synthetic-protected-password";
 const ROTATED_PASSWORD: &[u8] = b"synthetic-protected-replacement";
+const FINAL_PASSWORD: &[u8] = b"synthetic-protected-final-password";
 
 fn wait_for_fixture<T>(ticket: Ticket<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -578,10 +643,15 @@ fn line_fixture(client: &mut FixtureClient) -> String {
     assert!(line.ends_with("\r\n"));
     assert!(!line.contains(std::str::from_utf8(FIXTURE_PASSWORD).unwrap()));
     assert!(!line.contains(std::str::from_utf8(ROTATED_PASSWORD).unwrap()));
+    assert!(!line.contains(std::str::from_utf8(FINAL_PASSWORD).unwrap()));
     line
 }
 
 fn fixture_login(client: &mut FixtureClient, password: &[u8]) {
+    fixture_login_account(client, "alice", password);
+}
+
+fn fixture_login_account(client: &mut FixtureClient, account: &str, password: &[u8]) {
     use base64ct::{Base64, Encoding};
     send_fixture(client, b"CAP LS 302\r\n");
     assert_eq!(
@@ -595,7 +665,9 @@ fn fixture_login(client: &mut FixtureClient, password: &[u8]) {
     assert_eq!(line_fixture(client), ":irc.local CAP Owner ACK sasl\r\n");
     send_fixture(client, b"AUTHENTICATE PLAIN\r\n");
     assert_eq!(line_fixture(client), ":irc.local AUTHENTICATE +\r\n");
-    let mut plain = zeroize::Zeroizing::new(b"\0alice\0".to_vec());
+    let mut plain = zeroize::Zeroizing::new(vec![0]);
+    plain.extend_from_slice(account.as_bytes());
+    plain.push(0);
     plain.extend_from_slice(password);
     let mut encoded = zeroize::Zeroizing::new([0u8; 400]);
     let encoded = Base64::encode(&plain, &mut *encoded).unwrap();
@@ -605,7 +677,7 @@ fn fixture_login(client: &mut FixtureClient, password: &[u8]) {
     send_fixture(client, &payload);
     assert_eq!(
         line_fixture(client),
-        ":irc.local 900 Owner Owner!guest@irc.local alice :You are now logged in\r\n"
+        format!(":irc.local 900 Owner Owner!guest@irc.local {account} :You are now logged in\r\n")
     );
     assert_eq!(
         line_fixture(client),
@@ -685,4 +757,155 @@ fn protected_sasl_action_checks_connection_and_rotation_before_notification() {
     fixture_login(&mut third, ROTATED_PASSWORD);
     observe_fixture(&mut third, ":irc.local NOTICE Owner :fixture current\r\n");
     close_fixture(third, third_server);
+}
+
+fn rotate_fixture(
+    client: &mut FixtureClient,
+    account: &str,
+    current: &[u8],
+    replacement: &[u8],
+    expected: &str,
+) {
+    let mut wire = zeroize::Zeroizing::new(b"PRIVMSG NickServ :SET PASSWORD ".to_vec());
+    wire.extend_from_slice(account.as_bytes());
+    wire.push(b' ');
+    wire.extend_from_slice(current);
+    wire.push(b' ');
+    wire.extend_from_slice(replacement);
+    wire.extend_from_slice(b"\r\n");
+    send_fixture(client, &wire);
+    assert_eq!(line_fixture(client), expected);
+}
+
+fn exercise_password_change(owner: Arc<CredentialWorker>) {
+    let denied = ":irc.local NOTICE Owner :fixture password change denied\r\n";
+    let changed = ":irc.local NOTICE Owner :fixture password changed\r\n";
+    let logout = ":irc.local 901 Owner Owner!guest@irc.local :You are now logged out\r\n";
+    for name in ["alice", "bob"] {
+        wait_for_fixture(
+            owner
+                .try_register(AccountName::new(name).unwrap(), FIXTURE_PASSWORD)
+                .unwrap(),
+        );
+    }
+    let (mut anonymous, anonymous_server) = start_protected_session(owner.clone());
+    send_fixture(&mut anonymous, b"NICK Owner\r\nUSER user 0 * :fixture\r\n");
+    assert_eq!(
+        line_fixture(&mut anonymous),
+        ":irc.local 001 Owner :fixture registered\r\n"
+    );
+    rotate_fixture(
+        &mut anonymous,
+        "alice",
+        FIXTURE_PASSWORD,
+        FINAL_PASSWORD,
+        denied,
+    );
+    close_fixture(anonymous, anonymous_server);
+
+    let (mut first, first_server) = start_protected_session(owner.clone());
+    fixture_login(&mut first, FIXTURE_PASSWORD);
+    rotate_fixture(&mut first, "bob", FIXTURE_PASSWORD, FINAL_PASSWORD, denied);
+    send_fixture(&mut first, b"PRIVMSG NickServ :SET PASSWORD alice\r\n");
+    assert_eq!(line_fixture(&mut first), denied);
+    wait_for_fixture(
+        owner
+            .try_rotate(
+                AccountName::new("alice").unwrap(),
+                FIXTURE_PASSWORD,
+                ROTATED_PASSWORD,
+            )
+            .unwrap(),
+    );
+    // Current credentials are correct, but connection proof was revoked.
+    rotate_fixture(
+        &mut first,
+        "alice",
+        ROTATED_PASSWORD,
+        FINAL_PASSWORD,
+        denied,
+    );
+    assert_eq!(line_fixture(&mut first), logout);
+    close_fixture(first, first_server);
+
+    let (mut other, other_server) = start_protected_session(owner.clone());
+    fixture_login_account(&mut other, "bob", FIXTURE_PASSWORD);
+    let (mut fresh, fresh_server) = start_protected_session(owner.clone());
+    fixture_login(&mut fresh, ROTATED_PASSWORD);
+    rotate_fixture(
+        &mut fresh,
+        "ALICE",
+        ROTATED_PASSWORD,
+        FINAL_PASSWORD,
+        changed,
+    );
+    assert_eq!(line_fixture(&mut fresh), logout);
+    rotate_fixture(
+        &mut fresh,
+        "alice",
+        FINAL_PASSWORD,
+        FIXTURE_PASSWORD,
+        denied,
+    );
+    close_fixture(fresh, fresh_server);
+    observe_fixture(&mut other, ":irc.local NOTICE Owner :fixture current\r\n");
+    close_fixture(other, other_server);
+
+    let (mut returned, returned_server) = start_protected_session(owner);
+    fixture_login(&mut returned, FINAL_PASSWORD);
+    observe_fixture(
+        &mut returned,
+        ":irc.local NOTICE Owner :fixture current\r\n",
+    );
+    close_fixture(returned, returned_server);
+}
+
+#[test]
+fn protected_password_change_requires_current_same_account_proof() {
+    let _credential_fixture = crate::credential_fixture_guard();
+    let owner = Arc::new(CredentialWorker::memory(AccountStore::new(2).unwrap(), 4, 2).unwrap());
+    exercise_password_change(owner.clone());
+    Arc::try_unwrap(owner).ok().unwrap().shutdown().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn protected_password_change_is_durable_after_reopen() {
+    use ircd_services::durable::DurableAccountOwner;
+    use std::os::unix::fs::DirBuilderExt;
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _credential_fixture = crate::credential_fixture_guard();
+    let base = std::env::temp_dir().join(format!(
+        "ircd-password-fixture-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let fixture = Fixture(base);
+    let path = fixture.0.join("private");
+    let owner = Arc::new(
+        CredentialWorker::durable(DurableAccountOwner::initialize(&path, 2).unwrap(), 4, 2)
+            .unwrap(),
+    );
+    exercise_password_change(owner.clone());
+    Arc::try_unwrap(owner).ok().unwrap().shutdown().unwrap();
+    let mut reopened = DurableAccountOwner::open(&path, 2).unwrap();
+    let alice = AccountName::new("alice").unwrap();
+    assert!(reopened.authenticate(&alice, FIXTURE_PASSWORD).is_err());
+    assert!(reopened.authenticate(&alice, ROTATED_PASSWORD).is_err());
+    assert!(reopened.authenticate(&alice, FINAL_PASSWORD).is_ok());
+    assert!(
+        reopened
+            .authenticate(&AccountName::new("bob").unwrap(), FIXTURE_PASSWORD)
+            .is_ok()
+    );
 }
