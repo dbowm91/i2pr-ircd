@@ -77,12 +77,12 @@ fn split_and_coalesced_registration_with_cap() {
     );
     assert_eq!(line(&mut client), ":irc.local CAP * LS :\r\n");
     assert_eq!(line(&mut client), "PONG irc.local guard\r\n");
-    send(&mut client, b"CAP END\r\nPING :after\r\nWHOIS Guest\r\n");
+    send(&mut client, b"CAP END\r\nPING :after\r\nWHO Guest\r\n");
     welcomed(&mut client, "Guest");
     assert_eq!(line(&mut client), "PONG irc.local after\r\n");
     assert_eq!(
         line(&mut client),
-        ":irc.local 421 Guest WHOIS :Unknown command\r\n"
+        ":irc.local 421 Guest WHO :Unknown command\r\n"
     );
     send(&mut client, b"QUIT :bye\r\n");
     closed(&mut client);
@@ -615,5 +615,229 @@ fn service_free_listener_has_no_reserved_pseudousers_or_service_capabilities() {
     assert!(line(&mut guest).contains(" 366 Guest #chat "));
     send(&mut guest, b"PING :after\r\n");
     assert_eq!(line(&mut guest), "PONG irc.local after\r\n");
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn nickname_change_rekeys_membership_and_deduplicates_shared_peers() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta["), (&mut c, "Other")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    for channel in ["#one", "#two"] {
+        let join = format!("JOIN {channel}\r\n");
+        send(&mut a, join.as_bytes());
+        joined(&mut a, "Alpha", channel);
+        send(&mut b, join.as_bytes());
+        joined(&mut b, "Beta[", channel);
+        assert_eq!(
+            line(&mut a),
+            format!(":Beta[!guest@irc.local JOIN {channel}\r\n")
+        );
+    }
+    send(
+        &mut a,
+        b"NICK beta{\r\nNICK 1bad\r\nNICK\r\nNICK Renamed\r\nUSER u 0 * :x\r\n",
+    );
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 433 Alpha beta{ :Nickname is already in use\r\n"
+    );
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 432 Alpha 1bad :Erroneous nickname\r\n"
+    );
+    assert_eq!(line(&mut a), ":irc.local 431 Alpha :No nickname given\r\n");
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local NICK Renamed\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 462 Renamed :Already registered\r\n"
+    );
+    assert_eq!(line(&mut b), ":Alpha!guest@irc.local NICK Renamed\r\n");
+    send(&mut b, b"PING once\r\n");
+    assert_eq!(line(&mut b), "PONG irc.local once\r\n");
+    send(&mut c, b"PING unrelated\r\n");
+    assert_eq!(line(&mut c), "PONG irc.local unrelated\r\n");
+    send(&mut a, b"NICK rENAMED\r\nNICK rENAMED\r\nPING same\r\n");
+    assert_eq!(line(&mut a), ":Renamed!guest@irc.local NICK rENAMED\r\n");
+    assert_eq!(line(&mut a), "PONG irc.local same\r\n");
+    assert_eq!(line(&mut b), ":Renamed!guest@irc.local NICK rENAMED\r\n");
+    send(&mut b, b"PRIVMSG renamed :direct\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Beta[!guest@irc.local PRIVMSG rENAMED direct\r\n"
+    );
+    send(&mut a, b"PRIVMSG #two :message\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":rENAMED!guest@irc.local PRIVMSG #two message\r\n"
+    );
+    send(&mut b, b"PRIVMSG Alpha :old\r\n");
+    assert_eq!(line(&mut b), ":irc.local 401 Beta[ Alpha :No such nick\r\n");
+    let mut replacement = connect(server.local_addr());
+    register(&mut replacement, "Alpha");
+    welcomed(&mut replacement, "Alpha");
+    send(&mut a, b"QUIT\r\n");
+    closed(&mut a);
+    assert_eq!(
+        line(&mut b),
+        ":rENAMED!guest@irc.local QUIT :Client disconnected\r\n"
+    );
+    send(&mut b, b"NAMES #one\r\n");
+    assert_eq!(line(&mut b), ":irc.local 353 Beta[ @ #one Beta[\r\n");
+    assert!(line(&mut b).starts_with(":irc.local 366 Beta[ #one "));
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn whois_and_away_expose_only_fixed_profile_and_shared_channels() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta"), (&mut c, "Other")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    send(&mut a, b"JOIN #shared\r\nJOIN #private\r\n");
+    joined(&mut a, "Alpha", "#shared");
+    joined(&mut a, "Alpha", "#private");
+    send(&mut b, b"JOIN #shared\r\n");
+    joined(&mut b, "Beta", "#shared");
+    assert!(line(&mut a).contains("JOIN #shared"));
+    send(&mut a, b"AWAY :Back later\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 306 Alpha :You have been marked as being away\r\n"
+    );
+    send(&mut b, b"WHOIS aLPHA\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 311 Beta Alpha guest irc.local * :IRC user\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 312 Beta Alpha irc.local :IRC server\r\n"
+    );
+    assert_eq!(line(&mut b), ":irc.local 319 Beta Alpha #shared\r\n");
+    assert_eq!(line(&mut b), ":irc.local 301 Beta Alpha :Back later\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 318 Beta Alpha :End of WHOIS list\r\n"
+    );
+    send(&mut c, b"WHOIS Alpha\r\n");
+    for code in ["311", "312", "301", "318"] {
+        let reply = line(&mut c);
+        assert!(reply.starts_with(&format!(":irc.local {code} Other Alpha ")));
+        for private in [
+            "#private",
+            "#shared",
+            "secret-user",
+            "secret-realname",
+            "127.0.0.1",
+        ] {
+            assert!(!reply.contains(private));
+        }
+    }
+    send(&mut b, b"PRIVMSG Alpha hi\r\n");
+    assert_eq!(line(&mut a), ":Beta!guest@irc.local PRIVMSG Alpha hi\r\n");
+    assert_eq!(line(&mut b), ":irc.local 301 Beta Alpha :Back later\r\n");
+    send(
+        &mut b,
+        b"NOTICE Alpha hi\r\nPRIVMSG #shared hi\r\nPING silent\r\n",
+    );
+    assert!(line(&mut a).contains("NOTICE Alpha hi"));
+    assert!(line(&mut a).contains("PRIVMSG #shared hi"));
+    assert_eq!(line(&mut b), "PONG irc.local silent\r\n");
+    send(&mut a, format!("AWAY :{}\r\n", "x".repeat(201)).as_bytes());
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 417 Alpha :Away message too long\r\n"
+    );
+    send(&mut b, b"PRIVMSG Alpha hi\r\n");
+    assert!(line(&mut a).contains("PRIVMSG Alpha hi"));
+    assert!(line(&mut b).contains("301 Beta Alpha :Back later"));
+    send(&mut a, b"NICK Next\r\n");
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local NICK Next\r\n");
+    assert_eq!(line(&mut b), ":Alpha!guest@irc.local NICK Next\r\n");
+    send(&mut b, b"WHOIS Next\r\n");
+    for code in ["311", "312", "319", "301", "318"] {
+        let reply = line(&mut b);
+        assert!(reply.starts_with(&format!(":irc.local {code} Beta Next ")));
+        if code == "301" {
+            assert!(reply.ends_with(":Back later\r\n"));
+        }
+    }
+    send(&mut a, b"AWAY :\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 305 Next :You are no longer marked as being away\r\n"
+    );
+    send(&mut b, b"WHOIS Next\r\n");
+    for code in ["311", "312", "319", "318"] {
+        assert!(line(&mut b).starts_with(&format!(":irc.local {code} Beta Next ")));
+    }
+    send(&mut b, b"WHOIS Alpha\r\nWHOIS *\r\n");
+    for nick in ["Alpha", "*"] {
+        assert!(line(&mut b).starts_with(&format!(":irc.local 401 Beta {nick} ")));
+        assert!(line(&mut b).starts_with(&format!(":irc.local 318 Beta {nick} ")));
+    }
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn competing_nickname_changes_admit_exactly_one_folded_owner() {
+    use std::sync::{Arc, Barrier};
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    register(&mut a, "Alpha");
+    welcomed(&mut a, "Alpha");
+    register(&mut b, "Beta");
+    welcomed(&mut b, "Beta");
+    let gate = Arc::new(Barrier::new(3));
+    let attempt = |mut client, gate: Arc<Barrier>, target: &'static [u8]| {
+        thread::spawn(move || {
+            gate.wait();
+            send(&mut client, target);
+            let reply = line(&mut client);
+            (client, reply)
+        })
+    };
+    let a = attempt(a, gate.clone(), b"NICK Race[\r\n");
+    let b = attempt(b, gate.clone(), b"NICK rACE{\r\n");
+    gate.wait();
+    let (mut a, result_a) = a.join().unwrap();
+    let (mut b, result_b) = b.join().unwrap();
+    let (winner, loser, expected) = match (result_a.contains(" NICK "), result_b.contains(" NICK "))
+    {
+        (true, false) => {
+            assert_eq!(result_a, ":Alpha!guest@irc.local NICK Race[\r\n");
+            assert_eq!(
+                result_b,
+                ":irc.local 433 Beta rACE{ :Nickname is already in use\r\n"
+            );
+            (&mut a, &mut b, ":Beta!guest@irc.local PRIVMSG Race[ hi\r\n")
+        }
+        (false, true) => {
+            assert_eq!(
+                result_a,
+                ":irc.local 433 Alpha Race[ :Nickname is already in use\r\n"
+            );
+            assert_eq!(result_b, ":Beta!guest@irc.local NICK rACE{\r\n");
+            (
+                &mut b,
+                &mut a,
+                ":Alpha!guest@irc.local PRIVMSG rACE{ hi\r\n",
+            )
+        }
+        _ => panic!("exactly one owner required"),
+    };
+    send(loser, b"PRIVMSG race{ hi\r\n");
+    assert_eq!(line(winner), expected);
     server.shutdown().unwrap();
 }

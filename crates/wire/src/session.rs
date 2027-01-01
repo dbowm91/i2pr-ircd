@@ -156,6 +156,12 @@ pub enum RegistrationError {
     StaleAttempt,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NicknameCommitError {
+    NotRegistered,
+    InvalidNickname,
+}
+
 pub enum RegistrationOutcome {
     Accepted,
     Rejected(Reply),
@@ -192,6 +198,18 @@ impl Session {
 
     pub fn nickname(&self) -> Option<&str> {
         self.nickname.as_deref()
+    }
+
+    /// Update the displayed nickname after the host atomically changes its reservation.
+    pub fn commit_nickname(&mut self, nickname: &str) -> Result<(), NicknameCommitError> {
+        if !self.is_registered() {
+            return Err(NicknameCommitError::NotRegistered);
+        }
+        if !valid_nick(nickname.as_bytes()) {
+            return Err(NicknameCommitError::InvalidNickname);
+        }
+        self.nickname = Some(nickname.to_owned());
+        Ok(())
     }
 
     pub fn is_registered(&self) -> bool {

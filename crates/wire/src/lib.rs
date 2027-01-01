@@ -8,5 +8,6 @@ pub use line::{
     Message, Tag, WireError, encode_server_line, parse_line,
 };
 pub use session::{
-    Action, Registration, RegistrationError, RegistrationOutcome, Reply, Session, valid_nick,
+    Action, NicknameCommitError, Registration, RegistrationError, RegistrationOutcome, Reply,
+    Session, valid_nick,
 };
