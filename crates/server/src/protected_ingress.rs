@@ -630,6 +630,7 @@ fn close_fixture(mut client: FixtureClient, server: thread::JoinHandle<io::Resul
 
 #[test]
 fn protected_sasl_action_checks_connection_and_rotation_before_notification() {
+    let _credential_fixture = crate::credential_fixture_guard();
     let owner = Arc::new(CredentialWorker::memory(AccountStore::new(1).unwrap(), 4, 1).unwrap());
     wait_for_fixture(
         owner

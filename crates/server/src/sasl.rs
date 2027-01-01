@@ -683,6 +683,7 @@ mod tests {
 
     #[test]
     fn real_cap_and_sasl_success_then_rotation_revokes_only_connection() {
+        let _credential_fixture = crate::credential_fixture_guard();
         let owner = owner(PASS);
         let server = server(owner.clone());
         let mut client = connect(server.local_addr());
@@ -717,6 +718,7 @@ mod tests {
 
     #[test]
     fn exact_400_chunk_waits_for_plus_and_cap_req_is_atomic() {
+        let _credential_fixture = crate::credential_fixture_guard();
         let password = vec![b'x'; 293];
         let owner = owner(&password);
         let server = server(owner);
@@ -752,6 +754,7 @@ mod tests {
 
     #[test]
     fn wrong_authzid_malformed_oversize_and_attempt_bounds() {
+        let _credential_fixture = crate::credential_fixture_guard();
         let server = server(owner(PASS));
         let mut client = connect(server.local_addr());
         start(&mut client, "Bad");
@@ -774,6 +777,7 @@ mod tests {
 
     #[test]
     fn early_cap_end_and_abort_fence_pending_success_and_reconnect() {
+        let _credential_fixture = crate::credential_fixture_guard();
         let owner = owner(PASS);
         let server = server(owner);
         let mut client = connect(server.local_addr());
@@ -821,6 +825,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn sealed_durable_owner_withdraws_sasl_and_refuses_new_requests() {
+        let _credential_fixture = crate::credential_fixture_guard();
         use ircd_services::durable::DurableAccountOwner;
         use std::fs::{self, DirBuilder};
         use std::os::unix::fs::DirBuilderExt;
@@ -878,6 +883,7 @@ mod tests {
 
     #[test]
     fn sealed_health_observation_logs_out_even_before_proof_bit_changes() {
+        let _credential_fixture = crate::credential_fixture_guard();
         let owner = owner(PASS);
         let proof = wait(
             owner
