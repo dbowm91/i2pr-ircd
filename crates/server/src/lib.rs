@@ -8,6 +8,7 @@ mod chat;
 mod protected_ingress;
 #[cfg(test)]
 mod sasl;
+pub mod service_policy;
 
 #[cfg(test)]
 fn credential_fixture_guard() -> std::sync::MutexGuard<'static, ()> {

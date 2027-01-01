@@ -228,6 +228,15 @@ fn read_destination<S: Read>(
     }
 }
 
+pub(crate) fn accept_metadata<S: Read + Write>(
+    router: TrustedRouterStream<S>,
+) -> Result<(BufReader<S>, I2pDestination), StreamError> {
+    let mut stream = BufReader::new(router.stream);
+    read_status(&mut stream)?;
+    let destination = read_destination(&mut stream, router.dialect)?;
+    Ok((stream, destination))
+}
+
 impl LinkTable {
     /// Admits an inbound I2P stream only if its verified router metadata
     /// matches an explicitly authorized I2P destination pin.
@@ -238,16 +247,15 @@ impl LinkTable {
         if !self.config.local_role().allows_link(Direction::Inbound) {
             return Err(LinkError::InvalidDirection.into());
         }
-        let mut stream = BufReader::new(router.stream);
-        read_status(&mut stream)?;
-        let destination = read_destination(&mut stream, router.dialect)?;
+        let (stream, destination) = accept_metadata(router)?;
+        let pin = destination.pin();
         let peer = self
             .config
             .peers
             .values()
-            .find(|peer| peer.pin == destination.pin())
+            .find(|peer| peer.pin == pin)
             .ok_or(LinkError::UnknownPeer)?;
-        let token = self.connect(peer.node, Direction::Inbound, destination.pin())?;
+        let token = self.connect(peer.node, Direction::Inbound, pin)?;
         Ok(I2pLink { stream, token })
     }
 

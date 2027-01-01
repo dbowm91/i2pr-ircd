@@ -560,3 +560,60 @@ fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
     joined(&mut c, "Gamma", "#shared");
     server.shutdown().unwrap();
 }
+
+#[test]
+fn service_free_listener_has_no_reserved_pseudousers_or_service_capabilities() {
+    use i2pr_ircd_server::service_policy::{
+        OwnerAvailability, ServiceConfig, ServiceKind, ServiceRegistry,
+    };
+    let registry =
+        ServiceRegistry::resolve(&ServiceConfig::default(), OwnerAvailability::default()).unwrap();
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut guest = connect(server.local_addr());
+    send(&mut guest, b"CAP LS 302\r\nCAP REQ :sasl\r\n");
+    assert_eq!(line(&mut guest), ":irc.local CAP * LS :\r\n");
+    assert_eq!(line(&mut guest), ":irc.local CAP * NAK sasl\r\n");
+    send(
+        &mut guest,
+        b"NICK Guest\r\nUSER user 0 * :guest\r\nCAP END\r\n",
+    );
+    welcomed(&mut guest, "Guest");
+    for kind in ServiceKind::ALL {
+        let name = kind.conventional_name();
+        assert!(!registry.is_reserved_nick(name));
+        send(
+            &mut guest,
+            format!("PRIVMSG {name} :ordinary text\r\n").as_bytes(),
+        );
+        assert_eq!(
+            line(&mut guest),
+            format!(":irc.local 401 Guest {name} :No such nick\r\n")
+        );
+        let mut ordinary = connect(server.local_addr());
+        register(&mut ordinary, name);
+        welcomed(&mut ordinary, name);
+        send(
+            &mut guest,
+            format!("PRIVMSG {name} :ordinary text\r\n").as_bytes(),
+        );
+        assert_eq!(
+            line(&mut ordinary),
+            format!(":Guest!guest@irc.local PRIVMSG {name} :ordinary text\r\n")
+        );
+        send(&mut ordinary, b"PRIVMSG Guest :ordinary reply\r\n");
+        assert_eq!(
+            line(&mut guest),
+            format!(":{name}!guest@irc.local PRIVMSG Guest :ordinary reply\r\n")
+        );
+        send(&mut ordinary, b"QUIT\r\n");
+        closed(&mut ordinary);
+    }
+    send(&mut guest, b"JOIN #chat\r\n");
+    assert!(line(&mut guest).contains("JOIN #chat"));
+    assert!(line(&mut guest).contains(" 331 Guest #chat "));
+    assert!(line(&mut guest).contains(" 353 Guest @ #chat "));
+    assert!(line(&mut guest).contains(" 366 Guest #chat "));
+    send(&mut guest, b"PING :after\r\n");
+    assert_eq!(line(&mut guest), "PONG irc.local after\r\n");
+    server.shutdown().unwrap();
+}

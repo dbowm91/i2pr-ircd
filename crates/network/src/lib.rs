@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub mod client_admission;
 pub mod hostserv;
 pub mod i2p;
 
