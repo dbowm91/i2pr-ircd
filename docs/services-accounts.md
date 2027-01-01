@@ -59,19 +59,52 @@ restore. No record is silently evicted and the reconstituted principal
 is unchanged. The representation is bounded to under 512 KiB and
 credential work never follows imported cost parameters.
 
-This is a private snapshot serialization/validation boundary, not a disk
-store or authenticated backup format. The owner must trust the source of
-the snapshot; verifier replacement by an untrusted actor is not a supported
-import or migration path. No file I/O, encryption at rest, atomic replace,
-fsync, restrictive file mode, locking, multi-process fencing, rollback
-protection, recovery or cross-version credential migration is implemented.
-Do not log or publish snapshot bytes; the explicit private-byte accessor
-exists only for the future durable owner. A failed restore gives no partial
-table. Tests construct a fresh owner via snapshot/restore and verify account
-authentication, not a process-crash or durable storage guarantee.
+## Private durable owner (Linux and macOS)
 
-Next: a single canonical server-owned durable store with private permissions,
-atomic transaction and restart recovery; credential revision/session
+`ircd_services::durable::DurableAccountOwner` owns a local account store.
+Initialize a new directory exactly once, then reopen it after shutdown:
+
+```rust
+use ircd_services::durable::DurableAccountOwner;
+use std::path::Path;
+
+let path = Path::new("/private/operator-owned/accounts");
+let mut owner = DurableAccountOwner::initialize(path, 128)?;
+// On later starts use DurableAccountOwner::open(path, 128).
+# Ok::<(), ircd_services::durable::DurableError>(())
+```
+
+Use a trusted local filesystem and a stable parent directory controlled by
+the service operator. The new directory is mode 0700; the owner lock and
+snapshot are mode 0600, regular files, single links and the same UID as the
+directory. Existing unsafe modes, direct symlinks and file hardlinks are
+refused. Equivalent paths to one directory share its exclusive nonblocking
+OS file lock, which is held for the owner's lifetime. Never remove or replace
+the lock file while any owner can be running. The private parent and UID are
+trust boundaries, not a sandbox against another process with that UID, root,
+filesystem ACL grants or concurrent malicious path modification.
+
+Registration and rotation stage a bounded copy, write the private snapshot
+and SHA-256 checksum to an exclusive same-directory pending file, synchronize
+it, rename it over the committed snapshot and synchronize the directory.
+Initialization also synchronizes the parent. The checksum detects accidental
+corruption; it is not authentication, encryption at rest or rollback protection.
+A failed write poisons that owner rather than acknowledging a partial
+transaction. Reopen never creates missing state, accepts a malformed snapshot,
+or promotes a pending file. If a crash leaves a pending file, startup refuses;
+with all owners stopped, an operator must independently validate the committed
+snapshot and preserve the pending file for recovery before moving it aside.
+If an error occurs after rename, the persisted operation may have succeeded;
+reopen and check rather than retrying blindly.
+
+This API is available on Linux and macOS only. Tests cover local restart and
+ownership, not power-loss, network filesystems, ACLs, hostile same-UID peers
+or physical media failures. Windows durable storage remains unsupported until
+private ACL and replacement semantics are qualified; the portable in-memory
+account core remains available. The existing snapshot bytes are private,
+never log or publish them.
+
+Next: bounded blocking credential admission, credential revision/session
 revocation; registered nick alias ownership independent of account name,
 NickServ commands, SASL, integrated ChanServ/HostServ and other services.
 No separate federation service is required for the single-server target.
