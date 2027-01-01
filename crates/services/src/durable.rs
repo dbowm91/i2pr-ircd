@@ -214,7 +214,7 @@ impl DurableAccountOwner {
         })
     }
 
-    fn check(&mut self) -> Result<(), DurableError> {
+    pub(crate) fn check(&mut self) -> Result<(), DurableError> {
         if self.poisoned {
             return Err(DurableError::Poisoned);
         }
@@ -270,7 +270,17 @@ impl DurableAccountOwner {
         current: &[u8],
         replacement: &[u8],
     ) -> Result<(), DurableError> {
-        self.transaction(|store| store.change_password(name, current, replacement))
+        self.change_password_with_principal(name, current, replacement)
+            .map(|_| ())
+    }
+
+    pub(crate) fn change_password_with_principal(
+        &mut self,
+        name: &AccountName,
+        current: &[u8],
+        replacement: &[u8],
+    ) -> Result<PrincipalId, DurableError> {
+        self.transaction(|store| store.change_password_with_principal(name, current, replacement))
     }
 }
 
