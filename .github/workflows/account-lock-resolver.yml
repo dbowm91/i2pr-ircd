@@ -1,0 +1,51 @@
+name: Temporary account lock resolver rehearsal
+on:
+  push:
+    branches: [work/account-lock-resolver-rehearsal]
+    paths: [.github/workflows/account-lock-resolver.yml]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9257b33e314e8872a57f42552606e1fb280fb2c7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.89.0'
+      - name: Resolve exactly the account crate registry source graph
+        run: |
+          mkdir -p crates/services/src
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "3"
+          members = ["crates/network", "crates/server", "crates/wire", "crates/services"]
+          EOF
+          cat > crates/services/Cargo.toml <<'EOF'
+          [package]
+          name = "ircd-services"
+          version = "0.1.0"
+          edition = "2024"
+          rust-version = "1.89"
+          license = "Apache-2.0"
+          publish = false
+          
+          [dependencies]
+          argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+          getrandom = { version = "=0.4.4", default-features = false }
+          ircd-network = { path = "../network" }
+          subtle = { version = "=2.6.1", default-features = false }
+          zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+          EOF
+          printf '#![forbid(unsafe_code)]\n' > crates/services/src/lib.rs
+          cargo check --workspace
+          cargo check --workspace --locked
+          cargo tree -p ircd-services --locked
+          sha256sum Cargo.lock
+          printf 'LOCK_BEGIN\n'
+          cat Cargo.lock
+          printf 'LOCK_END\n'
