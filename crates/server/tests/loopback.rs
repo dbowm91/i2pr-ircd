@@ -33,6 +33,11 @@ fn welcomed(client: &mut BufReader<TcpStream>, name: &str) {
             reply.starts_with(&format!(":irc.local {code} {name} ")),
             "{reply}"
         );
+        if code == "004" {
+            assert!(reply.ends_with(" IRC - nosti\r\n"), "{reply}");
+        } else if code == "005" {
+            assert!(reply.contains(" CHANMODES=,,,nsti "), "{reply}");
+        }
         for private in [
             "127.0.0.1",
             "localhost",
@@ -957,5 +962,113 @@ fn channel_operator_permissions_follow_membership_and_nickname() {
     assert!(line(&mut c).contains(" 331 Gamma #ops "));
     assert_eq!(line(&mut c), ":irc.local 353 Gamma @ #ops @Gamma\r\n");
     assert!(line(&mut c).contains(" 366 Gamma #ops "));
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn invitation_grants_follow_live_guest_not_reusable_nickname_or_channel() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta"), (&mut c, "Gamma[")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    send(&mut a, b"JOIN #Ops\r\n");
+    joined(&mut a, "Alpha", "#Ops");
+    send(&mut b, b"JOIN #ops\r\n");
+    joined(&mut b, "Beta", "#Ops");
+    assert_eq!(line(&mut a), ":Beta!guest@irc.local JOIN #Ops\r\n");
+    send(&mut a, b"MODE #ops +it\r\nMODE #ops +i\r\n");
+    assert!(line(&mut a).contains(" 461 Alpha MODE "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops +i\r\n");
+    }
+    send(&mut b, b"MODE #ops\r\nINVITE Gamma{ #ops\r\n");
+    assert_eq!(line(&mut b), ":irc.local 324 Beta #Ops +nsi\r\n");
+    assert!(line(&mut b).contains(" 482 Beta #Ops "));
+    send(&mut c, b"JOIN #ops\r\nMODE #ops\r\nINVITE Alpha #ops\r\n");
+    assert!(line(&mut c).contains(" 473 Gamma[ #ops "));
+    assert!(line(&mut c).contains(" 403 Gamma[ #ops "));
+    assert!(line(&mut c).contains(" 403 Gamma[ #ops "));
+    send(&mut a, b"INVITE Gamma{,Beta #ops\r\nINVITE Gamma{ #ops,#other\r\nINVITE Beta #ops\r\nINVITE Missing #ops\r\nINVITE Gamma{ #ops\r\nINVITE Gamma{ #ops\r\n");
+    assert!(line(&mut a).contains(" 461 Alpha INVITE "));
+    assert!(line(&mut a).contains(" 403 Alpha #ops,#other "));
+    assert!(line(&mut a).contains(" 443 Alpha Beta #Ops "));
+    assert!(line(&mut a).contains(" 401 Alpha Missing "));
+    for _ in 0..2 {
+        assert_eq!(line(&mut a), ":irc.local 341 Alpha Gamma[ #Ops\r\n");
+        assert_eq!(
+            line(&mut c),
+            ":Alpha!guest@irc.local INVITE Gamma[ #Ops\r\n"
+        );
+    }
+    send(&mut b, b"PING no-notify\r\n");
+    assert_eq!(line(&mut b), "PONG irc.local no-notify\r\n");
+    send(&mut c, b"NICK Guest\r\n");
+    assert_eq!(line(&mut c), ":Gamma[!guest@irc.local NICK Guest\r\n");
+    let mut d = connect(server.local_addr());
+    register(&mut d, "Gamma{");
+    welcomed(&mut d, "Gamma{");
+    send(&mut d, b"JOIN #ops\r\n");
+    assert!(line(&mut d).contains(" 473 Gamma{ #ops "));
+    send(&mut c, b"JOIN #ops\r\n");
+    assert_eq!(line(&mut c), ":Guest!guest@irc.local JOIN #Ops\r\n");
+    assert!(line(&mut c).contains(" 331 Guest #Ops "));
+    assert_eq!(
+        line(&mut c),
+        ":irc.local 353 Guest @ #Ops :@Alpha Beta Guest\r\n"
+    );
+    assert!(line(&mut c).contains(" 366 Guest #Ops "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Guest!guest@irc.local JOIN #Ops\r\n");
+    }
+    send(&mut c, b"PART #ops\r\nJOIN #ops\r\n");
+    for client in [&mut a, &mut b, &mut c] {
+        assert_eq!(line(client), ":Guest!guest@irc.local PART #Ops\r\n");
+    }
+    assert!(line(&mut c).contains(" 473 Guest #ops "));
+    send(&mut a, b"INVITE Guest #ops\r\n");
+    assert_eq!(line(&mut a), ":irc.local 341 Alpha Guest #Ops\r\n");
+    assert_eq!(line(&mut c), ":Alpha!guest@irc.local INVITE Guest #Ops\r\n");
+    send(&mut c, b"QUIT\r\n");
+    closed(&mut c);
+    let mut c = connect(server.local_addr());
+    register(&mut c, "Guest");
+    welcomed(&mut c, "Guest");
+    send(&mut c, b"JOIN #ops\r\n");
+    assert!(line(&mut c).contains(" 473 Guest #ops "));
+    send(
+        &mut a,
+        b"INVITE Gamma{ #ops\r\nMODE #ops -i\r\nMODE #ops +i\r\n",
+    );
+    assert_eq!(line(&mut a), ":irc.local 341 Alpha Gamma{ #Ops\r\n");
+    assert_eq!(
+        line(&mut d),
+        ":Alpha!guest@irc.local INVITE Gamma{ #Ops\r\n"
+    );
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops -i\r\n");
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops +i\r\n");
+    }
+    send(&mut d, b"JOIN #ops\r\n");
+    assert!(line(&mut d).contains(" 473 Gamma{ #ops "));
+    send(&mut a, b"INVITE Gamma{ #ops\r\nPART #ops\r\n");
+    assert_eq!(line(&mut a), ":irc.local 341 Alpha Gamma{ #Ops\r\n");
+    assert_eq!(
+        line(&mut d),
+        ":Alpha!guest@irc.local INVITE Gamma{ #Ops\r\n"
+    );
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local PART #Ops\r\n");
+    }
+    send(&mut b, b"PART #ops\r\n");
+    assert_eq!(line(&mut b), ":Beta!guest@irc.local PART #Ops\r\n");
+    send(&mut a, b"JOIN #ops\r\nMODE #ops +i\r\n");
+    joined(&mut a, "Alpha", "#ops");
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local MODE #ops +i\r\n");
+    send(&mut d, b"JOIN #ops\r\n");
+    assert!(line(&mut d).contains(" 473 Gamma{ #ops "));
     server.shutdown().unwrap();
 }
