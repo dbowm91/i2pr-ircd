@@ -7,7 +7,9 @@ use std::{
 };
 
 use base64ct::{Base64, Encoding};
-use i2pr_ircd_server::{Limits, SamGuestDispatcher};
+use i2pr_ircd_server::{
+    Limits, SamGuestDispatcher, SamListener, SamListenerConfig, SamListenerError,
+};
 use ircd_network::{
     client_admission::{Limits as AdmissionLimits, Rate, Refusal},
     sam_ingress::{IngressError, SamGuest, StockSamIngress},
@@ -60,22 +62,45 @@ fn hello(listener: &TcpListener) -> Wire {
     socket
 }
 
+fn mock_owner(listener: &TcpListener) -> Wire {
+    let mut wire = hello(listener);
+    assert_eq!(
+        line(&mut wire),
+        "SESSION CREATE STYLE=STREAM ID=irc DESTINATION=TRANSIENT SIGNATURE_TYPE=7\n"
+    );
+    send(
+        &mut wire,
+        b"SESSION STATUS RESULT=OK DESTINATION=synthetic\n",
+    );
+    wire
+}
+
+fn mock_accept(listener: &TcpListener) -> Wire {
+    let mut wire = hello(listener);
+    assert_eq!(line(&mut wire), "STREAM ACCEPT ID=irc SILENT=false\n");
+    wire
+}
+
+fn mock_guest(listener: &TcpListener, byte: u8, payload: &str) -> Wire {
+    let mut wire = mock_accept(listener);
+    let mut dest = vec![byte; 384];
+    dest.extend([0, 0, 0]);
+    let encoded = Base64::encode_string(&dest)
+        .replace('+', "-")
+        .replace('/', "~");
+    send(
+        &mut wire,
+        format!("STREAM STATUS RESULT=OK\n{encoded} FROM_PORT=100 TO_PORT=6667\n{payload}")
+            .as_bytes(),
+    );
+    wire
+}
+
 fn open() -> (TcpListener, StockSamIngress, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let (owner, wire) = thread::scope(|scope| {
-        let mock = scope.spawn(|| {
-            let mut wire = hello(&listener);
-            assert_eq!(
-                line(&mut wire),
-                "SESSION CREATE STYLE=STREAM ID=irc DESTINATION=TRANSIENT SIGNATURE_TYPE=7\n"
-            );
-            send(
-                &mut wire,
-                b"SESSION STATUS RESULT=OK DESTINATION=synthetic\n",
-            );
-            wire
-        });
+        let mock = scope.spawn(|| mock_owner(&listener));
         let owner = StockSamIngress::open(
             listener.local_addr().unwrap(),
             "irc",
@@ -103,21 +128,7 @@ fn incoming(
     payload: &str,
 ) -> (Result<SamGuest, IngressError>, Wire) {
     thread::scope(|scope| {
-        let mock = scope.spawn(move || {
-            let mut wire = hello(listener);
-            assert_eq!(line(&mut wire), "STREAM ACCEPT ID=irc SILENT=false\n");
-            let mut dest = vec![byte; 384];
-            dest.extend([0, 0, 0]);
-            let encoded = Base64::encode_string(&dest)
-                .replace('+', "-")
-                .replace('/', "~");
-            send(
-                &mut wire,
-                format!("STREAM STATUS RESULT=OK\n{encoded} FROM_PORT=100 TO_PORT=6667\n{payload}")
-                    .as_bytes(),
-            );
-            wire
-        });
+        let mock = scope.spawn(move || mock_guest(listener, byte, payload));
         let guest = owner.accept(WAIT);
         (guest, mock.join().unwrap())
     })
@@ -245,4 +256,106 @@ fn typed_sam_dispatch_preserves_guest_behavior_and_owner_admission() {
     let _ = bob.join().unwrap();
     let _ = reuse.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+fn start_listener() -> (TcpListener, SamListener, Wire) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (server, wire) = thread::scope(|scope| {
+        let mock = scope.spawn(|| mock_owner(&listener));
+        let server = SamListener::start_transient(SamListenerConfig {
+            trusted_endpoint: listener.local_addr().unwrap(),
+            session_id: "irc".into(),
+            startup_timeout: WAIT,
+            accept_timeout: Duration::from_secs(1),
+            guest_limits: Limits {
+                max_clients: 2,
+                ..Limits::default()
+            },
+            admission_limits: AdmissionLimits {
+                destination_live: 1,
+                ..AdmissionLimits::default()
+            },
+        })
+        .unwrap();
+        (server, mock.join().unwrap())
+    });
+    (listener, server, wire)
+}
+
+#[test]
+fn listener_recovers_accept_timeout_limits_and_joins_active_workers() {
+    let (listener, server, mut control) = start_listener();
+    let mut stalled = mock_accept(&listener);
+    send(&mut stalled, b"STREAM STATUS RESULT=OK\n");
+    closed(&mut stalled);
+    assert!(!server.is_finished());
+    // A data-side accept socket disappearing is not owner/control loss.
+    drop(mock_accept(&listener));
+
+    let mut a = mock_guest(&listener, 1, "NICK Alice\r\nUSER a 0 * :A\r\n");
+    welcomed(&mut a, "Alice");
+    send(&mut a, b"JOIN #room\r\n");
+    joined(&mut a, "Alice");
+    let mut duplicate = mock_guest(&listener, 1, "");
+    closed(&mut duplicate);
+
+    let mut b = mock_guest(&listener, 2, "NICK Bob\r\nUSER b 0 * :B\r\n");
+    welcomed(&mut b, "Bob");
+    send(&mut b, b"JOIN #room\r\n");
+    joined(&mut b, "Bob");
+    assert_eq!(line(&mut a), ":Bob!guest@irc.local JOIN #room\r\n");
+    send(&mut a, b"PRIVMSG #room :hello\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":Alice!guest@irc.local PRIVMSG #room hello\r\n"
+    );
+
+    let mut extra = mock_guest(&listener, 3, "");
+    closed(&mut extra);
+    send(&mut a, b"QUIT\r\n");
+    closed(&mut a);
+    assert_eq!(
+        line(&mut b),
+        ":Alice!guest@irc.local QUIT :Client disconnected\r\n"
+    );
+
+    // The completed worker and admission lease release both capacities.
+    let mut reuse = mock_guest(&listener, 1, "NICK Alice\r\nUSER a 0 * :A\r\n");
+    welcomed(&mut reuse, "Alice");
+    send(&mut reuse, b"JOIN #room\r\n");
+    joined(&mut reuse, "Alice");
+    assert_eq!(line(&mut b), ":Alice!guest@irc.local JOIN #room\r\n");
+
+    let mut pending = mock_accept(&listener);
+    send(&mut pending, b"STREAM STATUS RESULT=OK\n");
+    let start = Instant::now();
+    server.shutdown().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    closed(&mut pending);
+    closed(&mut control);
+    closed(&mut b);
+    closed(&mut reuse);
+}
+
+#[test]
+fn listener_fails_closed_on_router_owner_loss() {
+    let (listener, server, control) = start_listener();
+    let mut guest = mock_guest(&listener, 1, "NICK Alice\r\nUSER a 0 * :A\r\n");
+    welcomed(&mut guest, "Alice");
+    let mut pending = mock_accept(&listener);
+    send(&mut pending, b"STREAM STATUS RESULT=OK\n");
+    drop(control);
+    closed(&mut pending);
+    closed(&mut guest);
+    let end = Instant::now() + WAIT;
+    while !server.is_finished() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        server.shutdown(),
+        Err(SamListenerError::Ingress(IngressError::Closed))
+    );
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 }
