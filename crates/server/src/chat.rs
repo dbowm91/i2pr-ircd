@@ -33,7 +33,9 @@ struct User {
 struct Channel {
     name: String,
     members: BTreeSet<String>,
+    operators: BTreeSet<String>,
     topic: Option<Vec<u8>>,
+    topic_locked: bool,
 }
 
 impl User {
@@ -138,6 +140,9 @@ impl NickLease {
                 .ok_or_else(|| io::Error::other("missing channel membership"))?;
             channel.members.remove(&self.key);
             channel.members.insert(new_key.clone());
+            if channel.operators.remove(&self.key) {
+                channel.operators.insert(new_key.clone());
+            }
             recipients.extend(channel.members.iter().cloned());
         }
         user.nick = nick.to_owned();
@@ -167,6 +172,8 @@ impl NickLease {
             state.whois(&self.key, args);
         } else if message.is_command(b"MODE") {
             state.mode(&self.key, args);
+        } else if message.is_command(b"KICK") {
+            state.kick(&self.key, args);
         } else if message.is_command(b"PRIVMSG") {
             state.message(&self.key, args, false);
         } else if message.is_command(b"NOTICE") {
@@ -268,7 +275,9 @@ impl ChatState {
             .or_insert_with(|| Channel {
                 name: name.to_owned(),
                 members: BTreeSet::new(),
+                operators: BTreeSet::from([key.to_owned()]),
                 topic: None,
+                topic_locked: false,
             });
         channel.members.insert(key.to_owned());
         if let Some(user) = self.users.get_mut(key) {
@@ -315,6 +324,14 @@ impl ChatState {
             self.topic_reply(key, channel);
             return;
         };
+        if channel.topic_locked && !channel.operators.contains(key) {
+            self.reply(
+                key,
+                b"482",
+                &[channel.name.as_bytes(), b"You're not channel operator"],
+            );
+            return;
+        }
         if topic.len() > MAX_TOPIC_LEN {
             self.reply(key, b"417", &[b"Topic too long"]);
             return;
@@ -343,11 +360,15 @@ impl ChatState {
         let mut names = String::new();
         for member in &channel.members {
             if let Some(user) = self.users.get(member) {
-                if names.len() + user.nick.len() + 1 > 350 {
+                let is_operator = channel.operators.contains(member);
+                if names.len() + user.nick.len() + 1 + usize::from(is_operator) > 350 {
                     rows.push(std::mem::take(&mut names));
                 }
                 if !names.is_empty() {
                     names.push(' ');
+                }
+                if is_operator {
+                    names.push('@');
                 }
                 names.push_str(&user.nick);
             }
@@ -455,7 +476,12 @@ impl ChatState {
         if let Some(requester) = self.users.get(key) {
             for channel_key in requester.channels.intersection(&target.channels) {
                 if let Some(channel) = self.channels.get(channel_key) {
-                    self.reply(key, b"319", &[nick, channel.name.as_bytes()]);
+                    let name = if channel.operators.contains(&fold_nick(&target.nick)) {
+                        format!("@{}", channel.name)
+                    } else {
+                        channel.name.clone()
+                    };
+                    self.reply(key, b"319", &[nick, name.as_bytes()]);
                 }
             }
         }
@@ -465,7 +491,7 @@ impl ChatState {
         self.reply(key, b"318", &[nick, b"End of WHOIS list"]);
     }
 
-    fn mode(&self, key: &str, args: &[&[u8]]) {
+    fn mode(&mut self, key: &str, args: &[&[u8]]) {
         let Some(&raw) = args.first() else {
             self.reply(key, b"461", &[b"MODE", b"Not enough parameters"]);
             return;
@@ -474,15 +500,160 @@ impl ChatState {
             self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
             return;
         };
-        if args.len() == 1 {
-            self.reply(key, b"324", &[channel.name.as_bytes(), b"+ns"]);
-        } else {
+        let Some(&mode) = args.get(1) else {
+            let flags: &[u8] = if channel.topic_locked {
+                b"+nst"
+            } else {
+                b"+ns"
+            };
+            self.reply(key, b"324", &[channel.name.as_bytes(), flags]);
+            return;
+        };
+        if !channel.operators.contains(key) {
             self.reply(
                 key,
                 b"482",
                 &[channel.name.as_bytes(), b"You're not channel operator"],
             );
+            return;
         }
+        let channel_key = fold_nick(&channel.name);
+        let Some(sender) = self.users.get(key) else {
+            return;
+        };
+        let mask = prefix(&sender.nick);
+        let (target_key, target_nick) = match mode {
+            b"+t" | b"-t" if args.len() == 2 => (None, None),
+            b"+o" | b"-o" if args.len() == 3 => {
+                let raw_nick = args[2];
+                let Some(nick) = std::str::from_utf8(raw_nick)
+                    .ok()
+                    .filter(|nick| valid_nick(nick.as_bytes()))
+                else {
+                    self.reply(key, b"461", &[b"MODE", b"Invalid parameters"]);
+                    return;
+                };
+                let target = fold_nick(nick);
+                let Some(member) = self
+                    .users
+                    .get(&target)
+                    .filter(|_| channel.members.contains(&target))
+                else {
+                    self.reply(
+                        key,
+                        b"441",
+                        &[
+                            raw_nick,
+                            channel.name.as_bytes(),
+                            b"They aren't on that channel",
+                        ],
+                    );
+                    return;
+                };
+                (Some(target), Some(member.nick.as_bytes()))
+            }
+            b"+t" | b"-t" | b"+o" | b"-o" => {
+                self.reply(key, b"461", &[b"MODE", b"Invalid parameters"]);
+                return;
+            }
+            [b'+' | b'-', flag] if flag.is_ascii_alphabetic() => {
+                self.reply(key, b"472", &[&[*flag], b"Mode change not supported"]);
+                return;
+            }
+            _ => {
+                self.reply(key, b"461", &[b"MODE", b"Single mode change required"]);
+                return;
+            }
+        };
+        let mut params = vec![channel.name.as_bytes(), mode];
+        if let Some(nick) = target_nick {
+            params.push(nick);
+        }
+        let Ok(line) = encode_server_line(Some(mask.as_bytes()), b"MODE", &params) else {
+            self.reply(key, b"417", &[b"Input line too long"]);
+            return;
+        };
+        let enabled = mode[0] == b'+';
+        let Some(channel) = self.channels.get_mut(&channel_key) else {
+            return;
+        };
+        let changed = if let Some(target) = target_key {
+            if enabled {
+                channel.operators.insert(target)
+            } else {
+                channel.operators.remove(&target)
+            }
+        } else {
+            let changed = channel.topic_locked != enabled;
+            channel.topic_locked = enabled;
+            changed
+        };
+        if changed {
+            self.fanout(&self.channels[&channel_key].members, None, &line);
+        }
+    }
+
+    fn kick(&mut self, key: &str, args: &[&[u8]]) {
+        let [raw, raw_nick, reason @ ..] = args else {
+            self.reply(key, b"461", &[b"KICK", b"Not enough parameters"]);
+            return;
+        };
+        if reason.len() > 1 {
+            self.reply(key, b"461", &[b"KICK", b"Invalid parameters"]);
+            return;
+        }
+        let Some(channel) = self.member_channel(key, raw) else {
+            self.reply(key, b"403", &[safe_target(raw), b"No such channel"]);
+            return;
+        };
+        if !channel.operators.contains(key) {
+            self.reply(
+                key,
+                b"482",
+                &[channel.name.as_bytes(), b"You're not channel operator"],
+            );
+            return;
+        }
+        let Some(nick) = std::str::from_utf8(raw_nick)
+            .ok()
+            .filter(|nick| valid_nick(nick.as_bytes()))
+        else {
+            self.reply(key, b"461", &[b"KICK", b"Invalid parameters"]);
+            return;
+        };
+        let target = fold_nick(nick);
+        let Some(member) = self
+            .users
+            .get(&target)
+            .filter(|_| channel.members.contains(&target))
+        else {
+            self.reply(
+                key,
+                b"441",
+                &[
+                    raw_nick,
+                    channel.name.as_bytes(),
+                    b"They aren't on that channel",
+                ],
+            );
+            return;
+        };
+        let Some(sender) = self.users.get(key) else {
+            return;
+        };
+        let mask = prefix(&sender.nick);
+        let reason = reason.first().copied().unwrap_or(sender.nick.as_bytes());
+        let Ok(line) = encode_server_line(
+            Some(mask.as_bytes()),
+            b"KICK",
+            &[channel.name.as_bytes(), member.nick.as_bytes(), reason],
+        ) else {
+            self.reply(key, b"417", &[b"Input line too long"]);
+            return;
+        };
+        let channel_key = fold_nick(&channel.name);
+        self.fanout(&channel.members, None, &line);
+        self.remove_membership(&target, &channel_key);
     }
 
     fn part(&mut self, key: &str, args: &[&[u8]]) {
@@ -594,6 +765,7 @@ impl ChatState {
         }
         if let Some(channel) = self.channels.get_mut(channel_key) {
             channel.members.remove(key);
+            channel.operators.remove(key);
             if channel.members.is_empty() {
                 self.channels.remove(channel_key);
             }
@@ -682,7 +854,9 @@ mod tests {
                 Channel {
                     name: channel.clone(),
                     members: member_keys.clone(),
+                    operators: BTreeSet::new(),
                     topic: None,
+                    topic_locked: false,
                 },
             );
         }

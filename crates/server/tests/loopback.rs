@@ -431,7 +431,7 @@ fn channel_limits_recover_after_part_and_last_member_disconnect() {
 }
 
 #[test]
-fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
+fn topic_names_and_default_modes_are_member_scoped_and_ephemeral() {
     let server = Server::bind(0, Limits::default()).unwrap();
     let mut a = connect(server.local_addr());
     let mut b = connect(server.local_addr());
@@ -469,7 +469,7 @@ fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
         line(&mut c),
         ":irc.local 366 Gamma #shared :End of NAMES list\r\n"
     );
-    assert_eq!(line(&mut c), ":irc.local 353 Gamma @ #Other Gamma\r\n");
+    assert_eq!(line(&mut c), ":irc.local 353 Gamma @ #Other @Gamma\r\n");
     assert_eq!(
         line(&mut c),
         ":irc.local 366 Gamma * :End of NAMES list\r\n"
@@ -483,7 +483,7 @@ fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
     );
     assert_eq!(
         line(&mut b),
-        ":irc.local 353 Beta @ #Shared :Alpha Beta\r\n"
+        ":irc.local 353 Beta @ #Shared :@Alpha Beta\r\n"
     );
     assert_eq!(
         line(&mut b),
@@ -496,7 +496,7 @@ fn topic_names_and_fixed_modes_are_member_scoped_and_ephemeral() {
     );
     assert_eq!(
         line(&mut b),
-        ":irc.local 353 Beta @ #Shared :Alpha Beta\r\n"
+        ":irc.local 353 Beta @ #Shared :@Alpha Beta\r\n"
     );
     assert_eq!(
         line(&mut b),
@@ -723,7 +723,7 @@ fn whois_and_away_expose_only_fixed_profile_and_shared_channels() {
         line(&mut b),
         ":irc.local 312 Beta Alpha irc.local :IRC server\r\n"
     );
-    assert_eq!(line(&mut b), ":irc.local 319 Beta Alpha #shared\r\n");
+    assert_eq!(line(&mut b), ":irc.local 319 Beta Alpha @#shared\r\n");
     assert_eq!(line(&mut b), ":irc.local 301 Beta Alpha :Back later\r\n");
     assert_eq!(
         line(&mut b),
@@ -839,5 +839,123 @@ fn competing_nickname_changes_admit_exactly_one_folded_owner() {
     };
     send(loser, b"PRIVMSG race{ hi\r\n");
     assert_eq!(line(winner), expected);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn channel_operator_permissions_follow_membership_and_nickname() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta"), (&mut c, "Gamma")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    send(&mut a, b"JOIN #Ops\r\n");
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local JOIN #Ops\r\n");
+    assert!(line(&mut a).contains(" 331 Alpha #Ops "));
+    assert_eq!(line(&mut a), ":irc.local 353 Alpha @ #Ops @Alpha\r\n");
+    assert!(line(&mut a).contains(" 366 Alpha #Ops "));
+    send(&mut b, b"JOIN #ops\r\n");
+    joined(&mut b, "Beta", "#Ops");
+    assert_eq!(line(&mut a), ":Beta!guest@irc.local JOIN #Ops\r\n");
+    send(&mut c, b"KICK #ops Alpha\r\nMODE #ops +o Gamma\r\n");
+    for _ in 0..2 {
+        assert_eq!(
+            line(&mut c),
+            ":irc.local 403 Gamma #ops :No such channel\r\n"
+        );
+    }
+    send(&mut b, b"MODE #ops +o Beta\r\nKICK #ops Alpha\r\n");
+    for _ in 0..2 {
+        assert_eq!(
+            line(&mut b),
+            ":irc.local 482 Beta #Ops :You're not channel operator\r\n"
+        );
+    }
+    send(
+        &mut a,
+        b"MODE #ops +ot Beta\r\nMODE #ops -s\r\nMODE #ops +o Gamma\r\nMODE #ops +t\r\n",
+    );
+    assert!(line(&mut a).contains(" 461 Alpha MODE "));
+    assert!(line(&mut a).contains(" 472 Alpha s "));
+    assert!(line(&mut a).contains(" 441 Alpha Gamma #Ops "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops +t\r\n");
+    }
+    send(&mut b, b"MODE #ops\r\nTOPIC #ops :blocked\r\n");
+    assert_eq!(line(&mut b), ":irc.local 324 Beta #Ops +nst\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 482 Beta #Ops :You're not channel operator\r\n"
+    );
+    send(&mut a, b"MODE #ops +o bETA\r\nMODE #ops -o Beta\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops +o Beta\r\n");
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops -o Beta\r\n");
+    }
+    send(&mut b, b"KICK #ops Alpha\r\n");
+    assert!(line(&mut b).contains(" 482 Beta #Ops "));
+    send(&mut a, b"MODE #ops +o Beta\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Ops +o Beta\r\n");
+    }
+    send(&mut b, b"NICK Renamed[\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Beta!guest@irc.local NICK Renamed[\r\n");
+    }
+    send(&mut b, b"KICK #ops Alpha,Gamma\r\n");
+    assert!(line(&mut b).contains(" 461 Renamed[ KICK "));
+    send(
+        &mut b,
+        format!("KICK #ops Alpha :{}\r\n", "x".repeat(480)).as_bytes(),
+    );
+    assert!(line(&mut b).contains(" 417 Renamed[ "));
+    send(&mut b, b"NAMES #ops\r\nKICK #ops Alpha :test removal\r\n");
+    assert_eq!(
+        line(&mut b),
+        ":irc.local 353 Renamed[ @ #Ops :@Alpha @Renamed[\r\n"
+    );
+    assert!(line(&mut b).contains(" 366 Renamed[ #Ops "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Renamed[!guest@irc.local KICK #Ops Alpha :test removal\r\n"
+        );
+    }
+    send(&mut a, b"PRIVMSG #ops :blocked\r\nJOIN #ops\r\n");
+    assert!(line(&mut a).contains(" 404 Alpha #ops "));
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local JOIN #Ops\r\n");
+    assert!(line(&mut a).contains(" 331 Alpha #Ops "));
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 353 Alpha @ #Ops :Alpha @Renamed[\r\n"
+    );
+    assert!(line(&mut a).contains(" 366 Alpha #Ops "));
+    assert_eq!(line(&mut b), ":Alpha!guest@irc.local JOIN #Ops\r\n");
+    send(&mut a, b"KICK #ops Renamed{\r\n");
+    assert!(line(&mut a).contains(" 482 Alpha #Ops "));
+    send(&mut b, b"MODE #ops -t\r\nPART #ops\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Renamed[!guest@irc.local MODE #Ops -t\r\n");
+        assert_eq!(line(client), ":Renamed[!guest@irc.local PART #Ops\r\n");
+    }
+    send(
+        &mut a,
+        b"TOPIC #ops :still a member\r\nMODE #ops +o Alpha\r\nPART #ops\r\n",
+    );
+    assert_eq!(
+        line(&mut a),
+        ":Alpha!guest@irc.local TOPIC #Ops :still a member\r\n"
+    );
+    assert!(line(&mut a).contains(" 482 Alpha #Ops "));
+    assert_eq!(line(&mut a), ":Alpha!guest@irc.local PART #Ops\r\n");
+    send(&mut c, b"PING untouched\r\nJOIN #ops\r\n");
+    assert_eq!(line(&mut c), "PONG irc.local untouched\r\n");
+    assert_eq!(line(&mut c), ":Gamma!guest@irc.local JOIN #ops\r\n");
+    assert!(line(&mut c).contains(" 331 Gamma #ops "));
+    assert_eq!(line(&mut c), ":irc.local 353 Gamma @ #ops @Gamma\r\n");
+    assert!(line(&mut c).contains(" 366 Gamma #ops "));
     server.shutdown().unwrap();
 }
