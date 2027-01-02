@@ -381,6 +381,10 @@ pub struct Client<S> {
 }
 
 impl<S> Client<S> {
+    pub(crate) fn transport_mut(&mut self) -> &mut S {
+        self.stream.as_mut().expect("owned stream").get_mut()
+    }
+
     pub fn authorize_command(&self, now: u64) -> Result<(), Refusal> {
         let mut state = self.state.lock().map_err(|_| Refusal::Poisoned)?;
         state.advance(now)?;

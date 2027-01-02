@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -77,6 +77,7 @@ struct DeadlineSocket {
     owner: Option<Arc<Owner>>,
     preface: Arc<AtomicBool>,
     deadline: Instant,
+    active_poll: Duration,
 }
 
 impl DeadlineSocket {
@@ -101,6 +102,7 @@ impl DeadlineSocket {
             owner,
             preface: Arc::new(AtomicBool::new(true)),
             deadline,
+            active_poll: POLL,
         })
     }
 
@@ -117,7 +119,7 @@ impl DeadlineSocket {
             }
             Ok(wait.min(POLL))
         } else {
-            Ok(POLL)
+            Ok(self.active_poll)
         }
     }
 
@@ -242,7 +244,22 @@ pub struct StockSamIngress {
     clock: Instant,
 }
 
+/// Opaque reference to exactly one live stock SAM owner.
+pub struct SamOwnerBinding(Weak<Owner>);
+
+impl SamOwnerBinding {
+    pub fn admits(&self, guest: &SamGuest) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &guest.owner) && owner.check().is_ok())
+    }
+}
+
 impl StockSamIngress {
+    pub fn binding(&self) -> SamOwnerBinding {
+        SamOwnerBinding(Arc::downgrade(&self.owner))
+    }
+
     pub fn open(
         trusted_endpoint: SocketAddr,
         id: &str,
@@ -324,6 +341,7 @@ impl StockSamIngress {
         preface.store(false, Ordering::Release);
         Ok(SamGuest {
             client,
+            accepted: Instant::now(),
             clock: self.clock,
             owner: self.owner.clone(),
         })
@@ -345,11 +363,27 @@ impl Drop for StockSamIngress {
 /// authorize_command on each complete IRC command before handling it.
 pub struct SamGuest {
     client: Client<DeadlineSocket>,
+    accepted: Instant,
     clock: Instant,
     owner: Arc<Owner>,
 }
 
 impl SamGuest {
+    /// The instant the verified router admission completed.
+    pub fn accepted_at(&self) -> Instant {
+        self.accepted
+    }
+
+    /// Cap the next data socket operation without exposing its descriptor.
+    pub fn set_poll_timeout(&mut self, wait: Duration) -> io::Result<()> {
+        if wait.is_zero() || wait > POLL {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.owner.check()?;
+        self.client.transport_mut().active_poll = wait;
+        Ok(())
+    }
+
     pub fn authorize_command(&self) -> Result<(), Refusal> {
         self.owner.check().map_err(|_| Refusal::Revoked)?;
         self.client

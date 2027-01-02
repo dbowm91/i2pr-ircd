@@ -2,7 +2,7 @@
 
 The experimental listener binds IPv4 loopback only, with a default port of 6667. Pass 0 for an OS-assigned port. It is not a public or I2P-facing daemon.
 
-A connection receives no verified peer binding. USER and socket addresses are not authenticated identity. The typed private ingress boundary has no public verified-binding constructor; a future separately qualified transport adapter must supply verified metadata without exposing it in client or federation records. Standard SAM and private AppHost prefaces are adapter-specific, not IRC inputs.
+An ordinary loopback connection receives no verified peer binding. USER and socket addresses are not authenticated identity. Standard SAM and private AppHost prefaces are adapter-specific, not IRC inputs.
 
 One accept owner supervises at most 64 client threads by default (hard maximum 256). Each connection has a bounded frame buffer, registration deadline, partial-frame deadline, idle deadline, and write deadline. Excess clients are disconnected without allocating a client worker. The byte/frame and parser limits remain those of the wire crate. The registration deadline cannot be extended by CAP negotiation or trickle traffic. A completed nickname reservation stays exclusive until a successful nickname change or connection termination, with RFC1459 casemapping for collision detection. A failed registration releases its reservation; a rejected nickname can be replaced on the same connection.
 
@@ -25,3 +25,20 @@ Routed messages use `nickname!guest@irc.local` and never the registration USER, 
 Each connection has a 64-frame outbound routing queue (at most 512 bytes per frame). Queue saturation marks only that connection for closure; no write occurs under the shared state lock. The worker drains at most 64 frames per pass, subject to the write deadline. A blocked worker closes on the write deadline or queue saturation and cannot hold the shared state. Messages are transient: no history, delivery receipts, or retries.
 
 This is a local development milestone, not production readiness, authentication or a privacy guarantee.
+
+## Typed SAM guest dispatch
+
+The library exposes a separate `SamGuestDispatcher` for guest traffic already
+admitted by one exact live `StockSamIngress` owner. It refuses guests from
+other owners, retains the original Destination quota lease, and dispatches
+through the same IRC registration and channel implementation. Each complete
+frame is authorized before it can affect registration, chat, or replies. A
+refusal closes that guest. Bounded registration starts at verified router
+acceptance, not when a caller later starts its worker.
+
+The caller owns SAM acceptance, bounded worker creation and joining after
+shutdown; the dispatcher additionally caps its active workers. Owner
+cancellation or control loss fences guest I/O. IRC replies retain the generic
+guest mask and never render the private Destination identity. No command-line
+SAM activation, account credentials or service authentication is enabled; the
+default loopback server is unchanged.

@@ -4,6 +4,9 @@ use i2pr_ircd_wire::{
     Action, Direction, Framer, RegistrationOutcome, Session, encode_server_line, parse_line,
 };
 mod chat;
+mod ingress;
+use ingress::GuestTransport;
+pub use ingress::SamGuestDispatcher;
 #[cfg(test)]
 mod protected_ingress;
 #[cfg(test)]
@@ -19,8 +22,8 @@ fn credential_fixture_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 use chat::{ChatPool, ChatState, MAX_CHANNEL_NAME, MAX_TOPIC_LEN, NickLease, QUEUE_CAPACITY};
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -190,15 +193,7 @@ fn accept_loop(
                     thread::Builder::new()
                         .name("irc-client".into())
                         .spawn(move || {
-                            let _ = serve(
-                                stream,
-                                IngressMetadata::default(),
-                                limits,
-                                pool,
-                                halt,
-                                accepted,
-                                accounts,
-                            );
+                            let _ = serve(stream, limits, pool, halt, accepted, accounts);
                         })
                 {
                     workers.push(worker);
@@ -230,7 +225,7 @@ fn fold_nick(nick: &str) -> String {
 }
 
 fn send(
-    stream: &mut TcpStream,
+    stream: &mut impl GuestTransport,
     bytes: &[u8],
     limit: Duration,
     stop: &AtomicBool,
@@ -242,7 +237,7 @@ fn send(
         if wait.is_zero() || stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "write deadline"));
         }
-        stream.set_write_timeout(Some(wait.min(POLL)))?;
+        stream.set_write_poll(wait.min(POLL))?;
         match stream.write(remaining) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(size) => remaining = &remaining[size..],
@@ -254,7 +249,7 @@ fn send(
 }
 
 fn drain(
-    stream: &mut TcpStream,
+    stream: &mut impl GuestTransport,
     received: &Receiver<Vec<u8>>,
     limits: Limits,
     stop: &AtomicBool,
@@ -290,7 +285,7 @@ fn retryable(error: &io::Error) -> bool {
 }
 
 fn numeric(
-    stream: &mut TcpStream,
+    stream: &mut impl GuestTransport,
     code: &[u8],
     args: &[&[u8]],
     limits: Limits,
@@ -302,7 +297,7 @@ fn numeric(
 }
 
 fn welcome(
-    stream: &mut TcpStream,
+    stream: &mut impl GuestTransport,
     nickname: &str,
     limits: Limits,
     stop: &AtomicBool,
@@ -359,16 +354,14 @@ fn welcome(
 }
 
 fn serve(
-    mut stream: TcpStream,
-    _ingress: IngressMetadata,
+    mut stream: impl GuestTransport,
     limits: Limits,
     pool: ChatPool,
     stop: Arc<AtomicBool>,
     accepted: Instant,
     _accounts: AccountMode,
 ) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
+    stream.prepare()?;
     let mut session = Session::new();
     let mut framer = Framer::new(Direction::Client);
     let mut lease: Option<NickLease> = None;
@@ -403,13 +396,13 @@ fn serve(
         #[cfg(test)]
         if let Some(sasl) = &mut sasl {
             sasl.poll(
-                &mut sasl::SaslOutput::PlainFixture(&mut stream),
+                &mut sasl::SaslOutput::PlainFixture(stream.plain_fixture()?),
                 &session,
                 limits,
                 &stop,
             )?;
         }
-        stream.set_read_timeout(Some(wait.min(POLL)))?;
+        stream.set_read_poll(wait.min(POLL))?;
         let count = match stream.read(&mut input[..]) {
             Ok(0) => return Ok(()),
             Ok(count) => count,
@@ -438,6 +431,9 @@ fn serve(
                 Err(_) => return Ok(()),
             };
             frame_start = None;
+            if !stream.authorize_frame() {
+                return Ok(());
+            }
             #[cfg(test)]
             let line = zeroize::Zeroizing::new(line);
             let message = match parse_line(&line, Direction::Client) {
@@ -448,7 +444,7 @@ fn serve(
             #[cfg(test)]
             if let Some(sasl) = &mut sasl
                 && sasl.handle(
-                    &mut sasl::SaslOutput::PlainFixture(&mut stream),
+                    &mut sasl::SaslOutput::PlainFixture(stream.plain_fixture()?),
                     &mut session,
                     &message,
                     limits,
