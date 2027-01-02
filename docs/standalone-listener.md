@@ -42,3 +42,28 @@ cancellation or control loss fences guest I/O. IRC replies retain the generic
 guest mask and never render the private Destination identity. No command-line
 SAM activation, account credentials or service authentication is enabled; the
 default loopback server is unchanged.
+
+### Explicit transient session owner
+
+`SamListener::start_transient` accepts explicit local SAM endpoint, session ID,
+startup/accept deadlines, admission limits and IRC guest limits. It creates a
+single transient STREAM owner, then supervises one pending ACCEPT and a
+bounded set of guest workers. Destination admission always precedes worker
+allocation. Individual data-side aborts, refused destinations and bounded
+accept deadlines can retry on the same still-live owner, with backoff. Owner
+control loss or ambiguous router rejection terminates the listener; there is
+no automatic replacement identity. Shutdown cancels the pending ACCEPT,
+closes the owner, fences guest I/O and joins all workers. The CLI and default
+ordinary loopback listener are unchanged.
+
+A durable listening Destination needs a separate protected host key provider:
+generate once, persist atomically with exclusive ownership and private
+permissions outside any guest-accessible directory, reopen only with the
+explicit validated key, and independently verify the public Destination
+associated with the session. Missing/malformed key or mismatch must fail
+closed, not silently create a different identity. Private key material must
+not enter logs, IRC messages, command-line arguments or general configuration
+exports. The transient library listener is not a deployment configuration for
+stable public I2P service; reusable keys, router authentication/keepalive and
+reconnect policy remain separate. No service credentials or actual public
+router operation are qualified by the local mock.

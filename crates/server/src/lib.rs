@@ -5,8 +5,10 @@ use i2pr_ircd_wire::{
 };
 mod chat;
 mod ingress;
+mod sam_listener;
 use ingress::GuestTransport;
 pub use ingress::SamGuestDispatcher;
+pub use sam_listener::{SamListener, SamListenerConfig, SamListenerError};
 #[cfg(test)]
 mod protected_ingress;
 #[cfg(test)]

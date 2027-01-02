@@ -256,6 +256,10 @@ impl SamOwnerBinding {
 }
 
 impl StockSamIngress {
+    pub fn is_open(&self) -> bool {
+        self.owner.check().is_ok()
+    }
+
     pub fn binding(&self) -> SamOwnerBinding {
         SamOwnerBinding(Arc::downgrade(&self.owner))
     }
