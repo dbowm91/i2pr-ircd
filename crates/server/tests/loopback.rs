@@ -34,9 +34,10 @@ fn welcomed(client: &mut BufReader<TcpStream>, name: &str) {
             "{reply}"
         );
         if code == "004" {
-            assert!(reply.ends_with(" IRC - nosti\r\n"), "{reply}");
+            assert!(reply.ends_with(" IRC - nostimv\r\n"), "{reply}");
         } else if code == "005" {
-            assert!(reply.contains(" CHANMODES=,,,nsti "), "{reply}");
+            assert!(reply.contains(" CHANMODES=,,,nstim "), "{reply}");
+            assert!(reply.contains(" PREFIX=(ov)@+ "), "{reply}");
         }
         for private in [
             "127.0.0.1",
@@ -1070,5 +1071,142 @@ fn invitation_grants_follow_live_guest_not_reusable_nickname_or_channel() {
     assert_eq!(line(&mut a), ":Alpha!guest@irc.local MODE #ops +i\r\n");
     send(&mut d, b"JOIN #ops\r\n");
     assert!(line(&mut d).contains(" 473 Gamma{ #ops "));
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn moderated_channels_grant_speech_without_operator_privileges() {
+    let server = Server::bind(0, Limits::default()).unwrap();
+    let mut a = connect(server.local_addr());
+    let mut b = connect(server.local_addr());
+    let mut c = connect(server.local_addr());
+    for (client, name) in [(&mut a, "Alpha"), (&mut b, "Beta["), (&mut c, "Gamma")] {
+        register(client, name);
+        welcomed(client, name);
+    }
+    send(&mut a, b"JOIN #Voice\r\n");
+    joined(&mut a, "Alpha", "#Voice");
+    send(&mut b, b"JOIN #voice\r\n");
+    joined(&mut b, "Beta[", "#Voice");
+    assert_eq!(line(&mut a), ":Beta[!guest@irc.local JOIN #Voice\r\n");
+    send(&mut a, b"MODE #voice +mv Beta{\r\nMODE #voice +m\r\n");
+    assert!(line(&mut a).contains(" 461 Alpha MODE "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Voice +m\r\n");
+    }
+    send(&mut b, b"MODE #voice\r\nMODE #voice +v Beta{\r\nPRIVMSG #voice :blocked\r\nNOTICE #voice :quiet\r\nPING barrier\r\n");
+    assert_eq!(line(&mut b), ":irc.local 324 Beta[ #Voice +nsm\r\n");
+    assert!(line(&mut b).contains(" 482 Beta[ #Voice "));
+    assert!(line(&mut b).contains(" 404 Beta[ #voice "));
+    assert_eq!(line(&mut b), "PONG irc.local barrier\r\n");
+    send(&mut a, b"PING no-leak\r\nMODE #voice +v Beta{,Gamma\r\nMODE #voice +v Gamma\r\nMODE #voice +v bETA{\r\n");
+    assert_eq!(line(&mut a), "PONG irc.local no-leak\r\n");
+    assert!(line(&mut a).contains(" 461 Alpha MODE "));
+    assert!(line(&mut a).contains(" 441 Alpha Gamma #Voice "));
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Alpha!guest@irc.local MODE #Voice +v Beta[\r\n"
+        );
+    }
+    send(&mut a, b"NAMES #voice\r\nWHOIS Beta{\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 353 Alpha @ #Voice :@Alpha +Beta[\r\n"
+    );
+    assert!(line(&mut a).contains(" 366 Alpha #Voice "));
+    assert!(line(&mut a).contains(" 311 Alpha Beta[ "));
+    assert!(line(&mut a).contains(" 312 Alpha Beta[ "));
+    assert_eq!(line(&mut a), ":irc.local 319 Alpha Beta[ +#Voice\r\n");
+    assert!(line(&mut a).contains(" 318 Alpha Beta[ "));
+    send(&mut c, b"WHOIS Beta{\r\nPRIVMSG #voice :outsider\r\n");
+    assert!(line(&mut c).contains(" 311 Gamma Beta[ "));
+    assert!(line(&mut c).contains(" 312 Gamma Beta[ "));
+    assert!(line(&mut c).contains(" 318 Gamma Beta[ "));
+    assert!(line(&mut c).contains(" 404 Gamma #voice "));
+    send(&mut b, b"PRIVMSG #voice :voiced\r\nNOTICE #voice :also voiced\r\nKICK #voice Alpha\r\nNICK Renamed\r\n");
+    assert!(line(&mut b).contains(" 482 Beta[ #Voice "));
+    assert_eq!(
+        line(&mut a),
+        ":Beta[!guest@irc.local PRIVMSG #Voice voiced\r\n"
+    );
+    assert_eq!(
+        line(&mut a),
+        ":Beta[!guest@irc.local NOTICE #Voice :also voiced\r\n"
+    );
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Beta[!guest@irc.local NICK Renamed\r\n");
+    }
+    send(
+        &mut a,
+        b"MODE #voice +o Renamed\r\nNAMES #voice\r\nMODE #voice -o Renamed\r\nNAMES #voice\r\n",
+    );
+    assert_eq!(
+        line(&mut a),
+        ":Alpha!guest@irc.local MODE #Voice +o Renamed\r\n"
+    );
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 353 Alpha @ #Voice :@Alpha @Renamed\r\n"
+    );
+    assert!(line(&mut a).contains(" 366 Alpha #Voice "));
+    assert_eq!(
+        line(&mut a),
+        ":Alpha!guest@irc.local MODE #Voice -o Renamed\r\n"
+    );
+    assert_eq!(
+        line(&mut a),
+        ":irc.local 353 Alpha @ #Voice :@Alpha +Renamed\r\n"
+    );
+    assert!(line(&mut a).contains(" 366 Alpha #Voice "));
+    assert_eq!(
+        line(&mut b),
+        ":Alpha!guest@irc.local MODE #Voice +o Renamed\r\n"
+    );
+    assert_eq!(
+        line(&mut b),
+        ":Alpha!guest@irc.local MODE #Voice -o Renamed\r\n"
+    );
+    send(&mut b, b"PRIVMSG #voice :after rename\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Renamed!guest@irc.local PRIVMSG #Voice :after rename\r\n"
+    );
+    send(&mut a, b"MODE #voice -v Renamed\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Alpha!guest@irc.local MODE #Voice -v Renamed\r\n"
+        );
+    }
+    send(&mut b, b"PRIVMSG #voice :now denied\r\n");
+    assert!(line(&mut b).contains(" 404 Renamed #voice "));
+    send(&mut a, b"MODE #voice +v Renamed\r\nKICK #voice Renamed\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(
+            line(client),
+            ":Alpha!guest@irc.local MODE #Voice +v Renamed\r\n"
+        );
+        assert_eq!(
+            line(client),
+            ":Alpha!guest@irc.local KICK #Voice Renamed Alpha\r\n"
+        );
+    }
+    send(
+        &mut b,
+        b"JOIN #voice\r\nPRIVMSG #voice :no inherited voice\r\n",
+    );
+    joined(&mut b, "Renamed", "#Voice");
+    assert_eq!(line(&mut a), ":Renamed!guest@irc.local JOIN #Voice\r\n");
+    assert!(line(&mut b).contains(" 404 Renamed #voice "));
+    send(&mut a, b"MODE #voice -m\r\n");
+    for client in [&mut a, &mut b] {
+        assert_eq!(line(client), ":Alpha!guest@irc.local MODE #Voice -m\r\n");
+    }
+    send(&mut b, b"PRIVMSG #voice :open again\r\n");
+    assert_eq!(
+        line(&mut a),
+        ":Renamed!guest@irc.local PRIVMSG #Voice :open again\r\n"
+    );
     server.shutdown().unwrap();
 }

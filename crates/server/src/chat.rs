@@ -35,9 +35,23 @@ struct Channel {
     name: String,
     members: BTreeSet<String>,
     operators: BTreeSet<String>,
+    voiced: BTreeSet<String>,
     topic: Option<Vec<u8>>,
     topic_locked: bool,
     invite_only: bool,
+    moderated: bool,
+}
+
+impl Channel {
+    fn member_prefix(&self, key: &str) -> Option<char> {
+        if self.operators.contains(key) {
+            Some('@')
+        } else if self.voiced.contains(key) {
+            Some('+')
+        } else {
+            None
+        }
+    }
 }
 
 impl User {
@@ -145,6 +159,9 @@ impl NickLease {
             channel.members.insert(new_key.clone());
             if channel.operators.remove(&self.key) {
                 channel.operators.insert(new_key.clone());
+            }
+            if channel.voiced.remove(&self.key) {
+                channel.voiced.insert(new_key.clone());
             }
             recipients.extend(channel.members.iter().cloned());
         }
@@ -288,9 +305,11 @@ impl ChatState {
                 name: name.to_owned(),
                 members: BTreeSet::new(),
                 operators: BTreeSet::from([key.to_owned()]),
+                voiced: BTreeSet::new(),
                 topic: None,
                 topic_locked: false,
                 invite_only: false,
+                moderated: false,
             });
         channel.members.insert(key.to_owned());
         if let Some(user) = self.users.get_mut(key) {
@@ -374,15 +393,15 @@ impl ChatState {
         let mut names = String::new();
         for member in &channel.members {
             if let Some(user) = self.users.get(member) {
-                let is_operator = channel.operators.contains(member);
-                if names.len() + user.nick.len() + 1 + usize::from(is_operator) > 350 {
+                let prefix = channel.member_prefix(member);
+                if names.len() + user.nick.len() + 1 + usize::from(prefix.is_some()) > 350 {
                     rows.push(std::mem::take(&mut names));
                 }
                 if !names.is_empty() {
                     names.push(' ');
                 }
-                if is_operator {
-                    names.push('@');
+                if let Some(prefix) = prefix {
+                    names.push(prefix);
                 }
                 names.push_str(&user.nick);
             }
@@ -490,8 +509,9 @@ impl ChatState {
         if let Some(requester) = self.users.get(key) {
             for channel_key in requester.channels.intersection(&target.channels) {
                 if let Some(channel) = self.channels.get(channel_key) {
-                    let name = if channel.operators.contains(&fold_nick(&target.nick)) {
-                        format!("@{}", channel.name)
+                    let name = if let Some(prefix) = channel.member_prefix(&fold_nick(&target.nick))
+                    {
+                        format!("{prefix}{}", channel.name)
                     } else {
                         channel.name.clone()
                     };
@@ -515,13 +535,17 @@ impl ChatState {
             return;
         };
         let Some(&mode) = args.get(1) else {
-            let flags: &[u8] = match (channel.topic_locked, channel.invite_only) {
-                (true, true) => b"+nsti",
-                (true, false) => b"+nst",
-                (false, true) => b"+nsi",
-                (false, false) => b"+ns",
-            };
-            self.reply(key, b"324", &[channel.name.as_bytes(), flags]);
+            let mut flags = b"+ns".to_vec();
+            for (enabled, flag) in [
+                (channel.topic_locked, b't'),
+                (channel.invite_only, b'i'),
+                (channel.moderated, b'm'),
+            ] {
+                if enabled {
+                    flags.push(flag);
+                }
+            }
+            self.reply(key, b"324", &[channel.name.as_bytes(), &flags]);
             return;
         };
         if !channel.operators.contains(key) {
@@ -538,8 +562,8 @@ impl ChatState {
         };
         let mask = prefix(&sender.nick);
         let (target_key, target_nick) = match mode {
-            b"+t" | b"-t" | b"+i" | b"-i" if args.len() == 2 => (None, None),
-            b"+o" | b"-o" if args.len() == 3 => {
+            b"+t" | b"-t" | b"+i" | b"-i" | b"+m" | b"-m" if args.len() == 2 => (None, None),
+            b"+o" | b"-o" | b"+v" | b"-v" if args.len() == 3 => {
                 let raw_nick = args[2];
                 let Some(nick) = std::str::from_utf8(raw_nick)
                     .ok()
@@ -567,7 +591,7 @@ impl ChatState {
                 };
                 (Some(target), Some(member.nick.as_bytes()))
             }
-            b"+t" | b"-t" | b"+i" | b"-i" | b"+o" | b"-o" => {
+            b"+t" | b"-t" | b"+i" | b"-i" | b"+m" | b"-m" | b"+o" | b"-o" | b"+v" | b"-v" => {
                 self.reply(key, b"461", &[b"MODE", b"Invalid parameters"]);
                 return;
             }
@@ -593,16 +617,21 @@ impl ChatState {
             return;
         };
         let changed = if let Some(target) = target_key {
-            if enabled {
-                channel.operators.insert(target)
+            let members = if mode[1] == b'v' {
+                &mut channel.voiced
             } else {
-                channel.operators.remove(&target)
+                &mut channel.operators
+            };
+            if enabled {
+                members.insert(target)
+            } else {
+                members.remove(&target)
             }
         } else {
-            let flag = if mode[1] == b'i' {
-                &mut channel.invite_only
-            } else {
-                &mut channel.topic_locked
+            let flag = match mode[1] {
+                b'i' => &mut channel.invite_only,
+                b'm' => &mut channel.moderated,
+                _ => &mut channel.topic_locked,
             };
             let changed = *flag != enabled;
             *flag = enabled;
@@ -834,7 +863,9 @@ impl ChatState {
                 reject(b"403", &[target, b"No such channel"]);
                 return;
             };
-            if !channel.members.contains(key) {
+            if !channel.members.contains(key)
+                || (channel.moderated && channel.member_prefix(key).is_none())
+            {
                 reject(b"404", &[target, b"Cannot send to channel"]);
                 return;
             }
@@ -885,6 +916,7 @@ impl ChatState {
         if let Some(channel) = self.channels.get_mut(channel_key) {
             channel.members.remove(key);
             channel.operators.remove(key);
+            channel.voiced.remove(key);
             if channel.members.is_empty() {
                 self.channels.remove(channel_key);
                 self.clear_invites(channel_key);
@@ -977,9 +1009,11 @@ mod tests {
                     name: channel.clone(),
                     members: member_keys.clone(),
                     operators: BTreeSet::new(),
+                    voiced: BTreeSet::new(),
                     topic: None,
                     topic_locked: false,
                     invite_only: false,
+                    moderated: false,
                 },
             );
         }
