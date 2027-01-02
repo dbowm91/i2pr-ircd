@@ -337,6 +337,7 @@ dependencies = [
  "base64ct",
  "eggnet-tls",
  "i2pr-ircd-wire",
+ "ircd-network",
  "ircd-services",
  "rcgen",
  "rustls",

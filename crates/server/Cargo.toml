@@ -11,6 +11,7 @@ name = "i2pr-ircd"
 path = "src/main.rs"
 
 [dependencies]
+ircd-network = { path = "../network" }
 i2pr-ircd-wire = { path = "../wire" }
 
 [dev-dependencies]

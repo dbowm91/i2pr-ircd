@@ -30,7 +30,7 @@ impl SaslOutput<'_> {
         stop: &AtomicBool,
     ) -> io::Result<()> {
         match self {
-            Self::PlainFixture(stream) => super::send(stream, bytes, limit, stop),
+            Self::PlainFixture(stream) => super::send(&mut **stream, bytes, limit, stop),
             Self::Protected(stream) => stream.send_bounded(bytes, limit, stop),
         }
     }
