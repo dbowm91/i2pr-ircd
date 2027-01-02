@@ -326,7 +326,7 @@ fn welcome(
     numeric(
         stream,
         b"004",
-        &[nick, SERVER.as_bytes(), b"IRC", b"-", b"nost"],
+        &[nick, SERVER.as_bytes(), b"IRC", b"-", b"nosti"],
         limits,
         stop,
     )?;
@@ -341,7 +341,7 @@ fn welcome(
             b"NICKLEN=30",
             b"CHANTYPES=#",
             b"PREFIX=(o)@",
-            b"CHANMODES=,,,nst",
+            b"CHANMODES=,,,nsti",
             channel_len.as_bytes(),
             topic_len.as_bytes(),
             b"are supported",

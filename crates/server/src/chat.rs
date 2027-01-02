@@ -25,6 +25,7 @@ pub(crate) struct ChatState {
 struct User {
     nick: String,
     channels: BTreeSet<String>,
+    invites: BTreeSet<String>,
     away: Option<Vec<u8>>,
     out: SyncSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
@@ -36,6 +37,7 @@ struct Channel {
     operators: BTreeSet<String>,
     topic: Option<Vec<u8>>,
     topic_locked: bool,
+    invite_only: bool,
 }
 
 impl User {
@@ -76,6 +78,7 @@ impl NickLease {
             User {
                 nick: nick.to_owned(),
                 channels: BTreeSet::new(),
+                invites: BTreeSet::new(),
                 away: None,
                 out,
                 closed,
@@ -172,6 +175,8 @@ impl NickLease {
             state.whois(&self.key, args);
         } else if message.is_command(b"MODE") {
             state.mode(&self.key, args);
+        } else if message.is_command(b"INVITE") {
+            state.invite(&self.key, args);
         } else if message.is_command(b"KICK") {
             state.kick(&self.key, args);
         } else if message.is_command(b"PRIVMSG") {
@@ -268,6 +273,13 @@ impl ChatState {
             self.reply(key, b"405", &[raw, b"Too many channels"]);
             return;
         }
+        if let Some(channel) = self.channels.get(&channel_key)
+            && channel.invite_only
+            && !user.invites.contains(&channel_key)
+        {
+            self.reply(key, b"473", &[raw, b"Cannot join channel (+i)"]);
+            return;
+        }
         let mask = prefix(&user.nick);
         let channel = self
             .channels
@@ -278,10 +290,12 @@ impl ChatState {
                 operators: BTreeSet::from([key.to_owned()]),
                 topic: None,
                 topic_locked: false,
+                invite_only: false,
             });
         channel.members.insert(key.to_owned());
         if let Some(user) = self.users.get_mut(key) {
             user.channels.insert(channel_key.clone());
+            user.invites.remove(&channel_key);
         }
         let channel = &self.channels[&channel_key];
         let name = channel.name.as_bytes();
@@ -501,10 +515,11 @@ impl ChatState {
             return;
         };
         let Some(&mode) = args.get(1) else {
-            let flags: &[u8] = if channel.topic_locked {
-                b"+nst"
-            } else {
-                b"+ns"
+            let flags: &[u8] = match (channel.topic_locked, channel.invite_only) {
+                (true, true) => b"+nsti",
+                (true, false) => b"+nst",
+                (false, true) => b"+nsi",
+                (false, false) => b"+ns",
             };
             self.reply(key, b"324", &[channel.name.as_bytes(), flags]);
             return;
@@ -523,7 +538,7 @@ impl ChatState {
         };
         let mask = prefix(&sender.nick);
         let (target_key, target_nick) = match mode {
-            b"+t" | b"-t" if args.len() == 2 => (None, None),
+            b"+t" | b"-t" | b"+i" | b"-i" if args.len() == 2 => (None, None),
             b"+o" | b"-o" if args.len() == 3 => {
                 let raw_nick = args[2];
                 let Some(nick) = std::str::from_utf8(raw_nick)
@@ -552,7 +567,7 @@ impl ChatState {
                 };
                 (Some(target), Some(member.nick.as_bytes()))
             }
-            b"+t" | b"-t" | b"+o" | b"-o" => {
+            b"+t" | b"-t" | b"+i" | b"-i" | b"+o" | b"-o" => {
                 self.reply(key, b"461", &[b"MODE", b"Invalid parameters"]);
                 return;
             }
@@ -584,12 +599,109 @@ impl ChatState {
                 channel.operators.remove(&target)
             }
         } else {
-            let changed = channel.topic_locked != enabled;
-            channel.topic_locked = enabled;
+            let flag = if mode[1] == b'i' {
+                &mut channel.invite_only
+            } else {
+                &mut channel.topic_locked
+            };
+            let changed = *flag != enabled;
+            *flag = enabled;
             changed
         };
         if changed {
+            if mode == b"-i" {
+                self.clear_invites(&channel_key);
+            }
             self.fanout(&self.channels[&channel_key].members, None, &line);
+        }
+    }
+
+    fn invite(&mut self, key: &str, args: &[&[u8]]) {
+        let [raw_nick, raw_channel] = args else {
+            self.reply(
+                key,
+                b"461",
+                &[b"INVITE", b"Exactly two parameters required"],
+            );
+            return;
+        };
+        let Some(nick) = std::str::from_utf8(raw_nick)
+            .ok()
+            .filter(|nick| valid_nick(nick.as_bytes()))
+        else {
+            self.reply(key, b"461", &[b"INVITE", b"Invalid parameters"]);
+            return;
+        };
+        let Some(channel) = self.member_channel(key, raw_channel) else {
+            self.reply(key, b"403", &[safe_target(raw_channel), b"No such channel"]);
+            return;
+        };
+        if channel.invite_only && !channel.operators.contains(key) {
+            self.reply(
+                key,
+                b"482",
+                &[channel.name.as_bytes(), b"You're not channel operator"],
+            );
+            return;
+        }
+        let target = fold_nick(nick);
+        let Some(recipient) = self
+            .users
+            .get(&target)
+            .filter(|user| !user.closed.load(Ordering::Acquire))
+        else {
+            self.reply(key, b"401", &[raw_nick, b"No such nick"]);
+            return;
+        };
+        if channel.members.contains(&target) {
+            self.reply(
+                key,
+                b"443",
+                &[
+                    recipient.nick.as_bytes(),
+                    channel.name.as_bytes(),
+                    b"is already on channel",
+                ],
+            );
+            return;
+        }
+        let Some(sender) = self.users.get(key) else {
+            return;
+        };
+        let channel_name = channel.name.clone();
+        let channel_key = fold_nick(&channel_name);
+        let invite_only = channel.invite_only;
+        let target_nick = recipient.nick.clone();
+        let mask = prefix(&sender.nick);
+        let Ok(line) = encode_server_line(
+            Some(mask.as_bytes()),
+            b"INVITE",
+            &[target_nick.as_bytes(), channel_name.as_bytes()],
+        ) else {
+            self.reply(key, b"417", &[b"Input line too long"]);
+            return;
+        };
+        let Some(recipient) = self.users.get_mut(&target) else {
+            return;
+        };
+        recipient.enqueue(&line);
+        if recipient.closed.load(Ordering::Acquire) {
+            self.reply(key, b"401", &[raw_nick, b"No such nick"]);
+            return;
+        }
+        // Only existing channels can grant an invitation, so each active user
+        // holds at most MAX_CHANNELS unique grants. Renaming moves the User.
+        if invite_only {
+            recipient.invites.insert(channel_key);
+        }
+        let away = recipient.away.clone();
+        self.reply(
+            key,
+            b"341",
+            &[target_nick.as_bytes(), channel_name.as_bytes()],
+        );
+        if let Some(reason) = away {
+            self.reply(key, b"301", &[target_nick.as_bytes(), &reason]);
         }
     }
 
@@ -759,15 +871,23 @@ impl ChatState {
         }
     }
 
+    fn clear_invites(&mut self, channel_key: &str) {
+        for user in self.users.values_mut() {
+            user.invites.remove(channel_key);
+        }
+    }
+
     fn remove_membership(&mut self, key: &str, channel_key: &str) {
         if let Some(user) = self.users.get_mut(key) {
             user.channels.remove(channel_key);
+            user.invites.remove(channel_key);
         }
         if let Some(channel) = self.channels.get_mut(channel_key) {
             channel.members.remove(key);
             channel.operators.remove(key);
             if channel.members.is_empty() {
                 self.channels.remove(channel_key);
+                self.clear_invites(channel_key);
             }
         }
     }
@@ -811,6 +931,7 @@ mod tests {
         let slow = User {
             nick: "slow".into(),
             channels: BTreeSet::new(),
+            invites: BTreeSet::new(),
             away: None,
             out,
             closed: closed.clone(),
@@ -842,6 +963,7 @@ mod tests {
                 User {
                     nick: nick.clone(),
                     channels: channel_keys.clone(),
+                    invites: BTreeSet::new(),
                     away: None,
                     out: out.clone(),
                     closed: closed.clone(),
@@ -857,6 +979,7 @@ mod tests {
                     operators: BTreeSet::new(),
                     topic: None,
                     topic_locked: false,
+                    invite_only: false,
                 },
             );
         }
