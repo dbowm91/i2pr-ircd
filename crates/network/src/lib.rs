@@ -6,6 +6,7 @@ use std::fmt;
 pub mod client_admission;
 pub mod hostserv;
 pub mod i2p;
+pub mod sam_ingress;
 
 const MAX_NODES: usize = 64;
 const MAX_CLAIMS: usize = 4096;
