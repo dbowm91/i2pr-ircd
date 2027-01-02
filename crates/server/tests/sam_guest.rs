@@ -12,7 +12,7 @@ use i2pr_ircd_server::{
 };
 use ircd_network::{
     client_admission::{Limits as AdmissionLimits, Rate, Refusal},
-    sam_ingress::{IngressError, SamGuest, StockSamIngress},
+    sam_ingress::{IngressError, SamGuest, StableDestinationKey, StockSamIngress},
 };
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -258,26 +258,29 @@ fn typed_sam_dispatch_preserves_guest_behavior_and_owner_admission() {
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 
+fn listener_config(listener: &TcpListener) -> SamListenerConfig {
+    SamListenerConfig {
+        trusted_endpoint: listener.local_addr().unwrap(),
+        session_id: "irc".into(),
+        startup_timeout: WAIT,
+        accept_timeout: Duration::from_secs(1),
+        guest_limits: Limits {
+            max_clients: 2,
+            ..Limits::default()
+        },
+        admission_limits: AdmissionLimits {
+            destination_live: 1,
+            ..AdmissionLimits::default()
+        },
+    }
+}
+
 fn start_listener() -> (TcpListener, SamListener, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let (server, wire) = thread::scope(|scope| {
         let mock = scope.spawn(|| mock_owner(&listener));
-        let server = SamListener::start_transient(SamListenerConfig {
-            trusted_endpoint: listener.local_addr().unwrap(),
-            session_id: "irc".into(),
-            startup_timeout: WAIT,
-            accept_timeout: Duration::from_secs(1),
-            guest_limits: Limits {
-                max_clients: 2,
-                ..Limits::default()
-            },
-            admission_limits: AdmissionLimits {
-                destination_live: 1,
-                ..AdmissionLimits::default()
-            },
-        })
-        .unwrap();
+        let server = SamListener::start_transient(listener_config(&listener)).unwrap();
         (server, mock.join().unwrap())
     });
     (listener, server, wire)
@@ -358,4 +361,141 @@ fn listener_fails_closed_on_router_owner_loss() {
         Err(SamListenerError::Ingress(IngressError::Closed))
     );
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
+fn i2p_base64(bytes: &[u8]) -> String {
+    Base64::encode_string(bytes)
+        .replace('+', "-")
+        .replace('/', "~")
+}
+
+fn synthetic_private_destination(byte: u8) -> Vec<u8> {
+    let mut bytes = vec![byte; 384];
+    bytes.extend([5, 0, 4, 0, 7, 0, 0]);
+    bytes.extend([0; 256]);
+    bytes.extend([0x37; 32]);
+    bytes
+}
+
+enum StableReply {
+    Good,
+    Refused,
+    WrongEcho,
+    WrongPublic,
+}
+
+fn stable_attempt(
+    listener: &TcpListener,
+    key: &StableDestinationKey,
+    encoded: &str,
+    public: &str,
+    reply: StableReply,
+) -> (Result<SamListener, SamListenerError>, Wire) {
+    thread::scope(|scope| {
+        let mock = scope.spawn(move || {
+            let mut wire = hello(listener);
+            assert!(
+                line(&mut wire)
+                    == format!("SESSION CREATE STYLE=STREAM ID=irc DESTINATION={encoded}\n")
+            );
+            if matches!(reply, StableReply::Refused) {
+                send(
+                    &mut wire,
+                    b"SESSION STATUS RESULT=INVALID_KEY MESSAGE=synthetic_refusal\n",
+                );
+                return wire;
+            }
+            let wrong = synthetic_private_destination(0x59);
+            let echo = if matches!(reply, StableReply::WrongEcho) {
+                i2p_base64(&wrong)
+            } else {
+                encoded.to_owned()
+            };
+            send(
+                &mut wire,
+                format!("SESSION STATUS RESULT=OK DESTINATION={echo}\n").as_bytes(),
+            );
+            if matches!(reply, StableReply::WrongEcho) {
+                return wire;
+            }
+            assert_eq!(line(&mut wire), "NAMING LOOKUP NAME=ME\n");
+            let me = if matches!(reply, StableReply::WrongPublic) {
+                i2p_base64(&wrong[..391])
+            } else {
+                public.to_owned()
+            };
+            send(
+                &mut wire,
+                format!("NAMING REPLY RESULT=OK NAME=ME VALUE={me}\n").as_bytes(),
+            );
+            wire
+        });
+        let server = SamListener::start_stable(listener_config(listener), key);
+        (server, mock.join().unwrap())
+    })
+}
+
+#[test]
+fn explicit_stable_destination_restarts_and_never_falls_back() {
+    // These are structural test bytes, not a generated or usable keypair.
+    let raw = synthetic_private_destination(0xf8);
+    let public = i2p_base64(&raw[..391]);
+    let encoded = i2p_base64(&raw);
+    let key = StableDestinationKey::import(encoded.clone().into_bytes()).unwrap();
+    assert_eq!(format!("{key:?}"), "StableDestinationKey(<redacted>)");
+    let mut offline = raw.clone();
+    offline[647..].fill(0);
+    let mut unsupported = raw.clone();
+    unsupported[388] = 11;
+    let mut injection = encoded.clone().into_bytes();
+    injection[10] = b'\n';
+    let mut trailing = raw;
+    trailing.push(1);
+    let mut noncanonical = encoded.clone().into_bytes();
+    let padding_bit = noncanonical.len() - 3;
+    assert_eq!(noncanonical[padding_bit], b'w');
+    noncanonical[padding_bit] = b'x';
+    for invalid in [
+        b"TRANSIENT".to_vec(),
+        public.clone().into_bytes(),
+        injection,
+        noncanonical,
+        i2p_base64(&offline).into_bytes(),
+        i2p_base64(&unsupported).into_bytes(),
+        i2p_base64(&trailing).into_bytes(),
+        encoded.replace('-', "+").replace('~', "/").into_bytes(),
+    ] {
+        assert_eq!(
+            StableDestinationKey::import(invalid).err(),
+            Some(IngressError::Invalid)
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    for _ in 0..2 {
+        let (server, mut control) =
+            stable_attempt(&listener, &key, &encoded, &public, StableReply::Good);
+        let server = server.unwrap();
+        let mut guest = mock_guest(&listener, 1, "NICK Alice\r\nUSER a 0 * :A\r\n");
+        welcomed(&mut guest, "Alice");
+        let mut pending = mock_accept(&listener);
+        server.shutdown().unwrap();
+        closed(&mut control);
+        closed(&mut guest);
+        closed(&mut pending);
+    }
+    for reply in [
+        StableReply::Refused,
+        StableReply::WrongEcho,
+        StableReply::WrongPublic,
+    ] {
+        let (server, mut control) = stable_attempt(&listener, &key, &encoded, &public, reply);
+        assert_eq!(
+            server.err(),
+            Some(SamListenerError::Ingress(IngressError::RouterRejected))
+        );
+        closed(&mut control);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
 }

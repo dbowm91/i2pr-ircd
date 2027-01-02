@@ -10,9 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64ct::{Base64, Encoding};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
 use crate::{
     client_admission::{Admission, Client, Limits, ModeratorDestination, Refusal},
-    i2p::TrustedRouterStream,
+    i2p::{I2pDestination, TrustedRouterStream},
 };
 
 const POLL: Duration = Duration::from_millis(100);
@@ -161,11 +165,11 @@ impl Write for DeadlineSocket {
     }
 }
 
-fn line(socket: &mut DeadlineSocket) -> Result<Vec<u8>, IngressError> {
-    let mut result = Vec::new();
+fn line(socket: &mut DeadlineSocket) -> Result<Zeroizing<Vec<u8>>, IngressError> {
+    let mut result = Zeroizing::new(Vec::with_capacity(MAX_CONTROL_LINE + 1));
+    let mut byte = Zeroizing::new([0u8; 1]);
     for _ in 0..=MAX_CONTROL_LINE {
-        let mut byte = [0];
-        socket.read_exact(&mut byte)?;
+        socket.read_exact(byte.as_mut_slice())?;
         if byte[0] == b'\n' {
             if result.last() == Some(&b'\r') {
                 result.pop();
@@ -178,6 +182,110 @@ fn line(socket: &mut DeadlineSocket) -> Result<Vec<u8>, IngressError> {
         result.push(byte[0]);
     }
     Err(IngressError::RouterRejected)
+}
+
+// SAM V3 PrivateKeyFile online Ed25519 / crypto type 0 profile.
+const DESTINATION_LEN: usize = 391;
+const PRIVATE_LEN: usize = DESTINATION_LEN + 256 + 32;
+const ENCODED_LEN: usize = PRIVATE_LEN.div_ceil(3) * 4;
+
+/// Imported host-owned SAM private Destination. Only the online signature
+/// type 7 / crypto type 0 profile is accepted here. No public-key-only,
+/// offline-signature, alternate certificate or unknown private format.
+pub struct StableDestinationKey {
+    encoded: Zeroizing<Vec<u8>>,
+    destination_hash: [u8; 32],
+}
+
+impl std::fmt::Debug for StableDestinationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StableDestinationKey(<redacted>)")
+    }
+}
+
+impl StableDestinationKey {
+    /// Consumes the caller's I2P Base64 private key buffer. Protected storage
+    /// and authorization are the caller's responsibility. Cryptographic key
+    /// validity is checked by the trusted SAM router during session creation.
+    pub fn import(encoded: Vec<u8>) -> Result<Self, IngressError> {
+        let encoded = Zeroizing::new(encoded);
+        let destination_hash = private_destination_hash(&encoded)?;
+        Ok(Self {
+            encoded,
+            destination_hash,
+        })
+    }
+}
+
+fn private_destination_hash(encoded: &[u8]) -> Result<[u8; 32], IngressError> {
+    if encoded.len() != ENCODED_LEN {
+        return Err(IngressError::Invalid);
+    }
+    let mut canonical = Zeroizing::new([0u8; ENCODED_LEN]);
+    for (out, byte) in canonical.iter_mut().zip(encoded) {
+        *out = match *byte {
+            b'-' => b'+',
+            b'~' => b'/',
+            b if b.is_ascii_alphanumeric() || b == b'=' => b,
+            _ => return Err(IngressError::Invalid),
+        };
+    }
+    let mut decoded = Zeroizing::new([0u8; PRIVATE_LEN]);
+    let bytes = Base64::decode(canonical.as_slice(), decoded.as_mut_slice())
+        .map_err(|_| IngressError::Invalid)?;
+    let mut reencoded = Zeroizing::new([0u8; ENCODED_LEN]);
+    if bytes.len() != PRIVATE_LEN
+        || Base64::encode(bytes, reencoded.as_mut_slice())
+            .map_err(|_| IngressError::Invalid)?
+            .as_bytes()
+            != canonical.as_slice()
+        || bytes[384..391] != [5, 0, 4, 0, 7, 0, 0]
+        || bytes[DESTINATION_LEN + 256..].iter().all(|&byte| byte == 0)
+    {
+        return Err(IngressError::Invalid);
+    }
+    Ok(Sha256::digest(&bytes[..DESTINATION_LEN]).into())
+}
+
+/// Find exactly one field. Never render a returned value in an error.
+fn field<'a>(line: &'a [u8], prefix: &[u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut matches = line
+        .strip_prefix(prefix)?
+        .split(|&b| b == b' ')
+        .filter_map(|field| field.strip_prefix(key));
+    let value = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn verify_stable(
+    socket: &mut DeadlineSocket,
+    status: &[u8],
+    key: &StableDestinationKey,
+) -> Result<(), IngressError> {
+    let echoed =
+        field(status, b"SESSION STATUS ", b"DESTINATION=").ok_or(IngressError::RouterRejected)?;
+    if private_destination_hash(echoed).map_err(|_| IngressError::RouterRejected)?
+        != key.destination_hash
+    {
+        return Err(IngressError::RouterRejected);
+    }
+    socket.write_all(b"NAMING LOOKUP NAME=ME\n")?;
+    let reply = line(socket)?;
+    let prefix = b"NAMING REPLY ";
+    if !accepted(&reply, prefix, false) || field(&reply, prefix, b"NAME=") != Some(b"ME") {
+        return Err(IngressError::RouterRejected);
+    }
+    let value = field(&reply, prefix, b"VALUE=").ok_or(IngressError::RouterRejected)?;
+    let public = std::str::from_utf8(value).map_err(|_| IngressError::RouterRejected)?;
+    let destination = I2pDestination::parse(public).map_err(|_| IngressError::RouterRejected)?;
+    if destination.pin().digest != key.destination_hash {
+        return Err(IngressError::RouterRejected);
+    }
+    Ok(())
 }
 
 fn accepted(response: &[u8], prefix: &[u8], hello: bool) -> bool {
@@ -271,6 +379,30 @@ impl StockSamIngress {
         stop: Arc<AtomicBool>,
         wait: Duration,
     ) -> Result<Self, IngressError> {
+        Self::open_inner(trusted_endpoint, id, limits, stop, wait, None)
+    }
+
+    /// Opens exactly the explicitly imported stable Destination. Failure
+    /// closes the attempted owner; no generated/transient fallback.
+    pub fn open_stable(
+        trusted_endpoint: SocketAddr,
+        id: &str,
+        limits: Limits,
+        stop: Arc<AtomicBool>,
+        wait: Duration,
+        key: &StableDestinationKey,
+    ) -> Result<Self, IngressError> {
+        Self::open_inner(trusted_endpoint, id, limits, stop, wait, Some(key))
+    }
+
+    fn open_inner(
+        trusted_endpoint: SocketAddr,
+        id: &str,
+        limits: Limits,
+        stop: Arc<AtomicBool>,
+        wait: Duration,
+        stable: Option<&StableDestinationKey>,
+    ) -> Result<Self, IngressError> {
         if !trusted_endpoint.ip().is_loopback()
             || trusted_endpoint.port() == 0
             || id.is_empty()
@@ -285,15 +417,24 @@ impl StockSamIngress {
         let admission = Admission::new(limits).map_err(IngressError::Admission)?;
         let mut socket = DeadlineSocket::open(trusted_endpoint, stop.clone(), None, deadline)?;
         hello(&mut socket)?;
-        socket.write_all(
-            format!("SESSION CREATE STYLE=STREAM ID={id} DESTINATION=TRANSIENT SIGNATURE_TYPE=7\n")
-                .as_bytes(),
-        )?;
-        // The router may include a private Destination in this reply. Never
-        // expose the line, retain it in the session, or use it as peer identity.
-        if !accepted(&line(&mut socket)?, b"SESSION STATUS ", false) {
+        socket.write_all(format!("SESSION CREATE STYLE=STREAM ID={id} DESTINATION=").as_bytes())?;
+        if let Some(key) = stable {
+            // Do not format the secret into an extra command allocation.
+            socket.write_all(&key.encoded)?;
+            socket.write_all(b"\n")?;
+        } else {
+            socket.write_all(b"TRANSIENT SIGNATURE_TYPE=7\n")?;
+        }
+        // The router may echo private material. The bounded response is
+        // zeroized on drop, and never exposed in an error or returned guest.
+        let status = line(&mut socket)?;
+        if !accepted(&status, b"SESSION STATUS ", false) {
             return Err(IngressError::RouterRejected);
         }
+        if let Some(key) = stable {
+            verify_stable(&mut socket, &status, key)?;
+        }
+        drop(status);
         socket.socket.set_nonblocking(true)?;
         let owner = Arc::new(Owner {
             socket: socket.socket,
