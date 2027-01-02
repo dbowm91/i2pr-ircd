@@ -485,8 +485,17 @@ fn serve(
                 }
                 Action::Dispatch => {
                     let owner = lease
-                        .as_ref()
+                        .as_mut()
                         .ok_or_else(|| io::Error::other("missing nickname ownership"))?;
+                    if message.is_command(b"NICK") {
+                        if let Some(nick) = owner.rename(message.params())? {
+                            session
+                                .commit_nickname(&nick)
+                                .map_err(|_| io::Error::other("nickname commit failed"))?;
+                        }
+                        drain(&mut stream, &received, limits, &stop, &closed)?;
+                        continue;
+                    }
                     if owner.dispatch(&message)? {
                         drain(&mut stream, &received, limits, &stop, &closed)?;
                         continue;

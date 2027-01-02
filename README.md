@@ -21,7 +21,7 @@ Rust 1.89 or newer:
 cargo run --locked -p i2pr-ircd-server -- 6667
 ```
 
-Connect a local IRC client to `127.0.0.1:6667` without a password or SASL. CAP negotiation, guest registration, PING/PONG, QUIT, single-target PRIVMSG/NOTICE and single-channel JOIN/PART are supported. Local guest messages are transient. Other registered commands currently receive an unknown-command reply. No federation or external I2P transport is available.
+Connect a local IRC client to `127.0.0.1:6667` without a password or SASL. CAP negotiation, guest registration, PING/PONG, QUIT, single-target PRIVMSG/NOTICE, single-channel JOIN/PART, NICK changes, AWAY and single-nickname WHOIS are supported. Local guest messages are transient. TOPIC, NAMES and channel MODE queries have a bounded member-facing subset; other unimplemented commands receive an unknown-command reply. No federation or external I2P transport is available.
 
 ## Build and test
 

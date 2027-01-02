@@ -1,5 +1,5 @@
 use crate::{SERVER, fold_nick};
-use i2pr_ircd_wire::{Message, encode_server_line};
+use i2pr_ircd_wire::{Message, encode_server_line, valid_nick};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ const MAX_CHANNELS: usize = 128;
 const MAX_CHANNELS_PER_CLIENT: usize = 16;
 pub(crate) const MAX_CHANNEL_NAME: usize = 50;
 pub(crate) const MAX_TOPIC_LEN: usize = 200;
+const MAX_AWAY_LEN: usize = 200;
 const MAX_NAMES_REPLY_FRAMES: usize = QUEUE_CAPACITY / 2;
 
 pub(crate) type ChatPool = Arc<Mutex<ChatState>>;
@@ -24,6 +25,7 @@ pub(crate) struct ChatState {
 struct User {
     nick: String,
     channels: BTreeSet<String>,
+    away: Option<Vec<u8>>,
     out: SyncSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
 }
@@ -72,6 +74,7 @@ impl NickLease {
             User {
                 nick: nick.to_owned(),
                 channels: BTreeSet::new(),
+                away: None,
                 out,
                 closed,
             },
@@ -80,6 +83,68 @@ impl NickLease {
             pool: pool.clone(),
             key,
         }))
+    }
+
+    pub(crate) fn rename(&mut self, args: &[&[u8]]) -> io::Result<Option<String>> {
+        let mut state = self
+            .pool
+            .lock()
+            .map_err(|_| io::Error::other("chat state unavailable"))?;
+        let Some(&raw) = args.first().filter(|nick| !nick.is_empty()) else {
+            state.reply(&self.key, b"431", &[b"No nickname given"]);
+            return Ok(None);
+        };
+        if args.len() != 1 || !valid_nick(raw) {
+            state.reply(
+                &self.key,
+                b"432",
+                &[safe_target(raw), b"Erroneous nickname"],
+            );
+            return Ok(None);
+        }
+        let nick = std::str::from_utf8(raw).map_err(io::Error::other)?;
+        let new_key = fold_nick(nick);
+        let user = state
+            .users
+            .get(&self.key)
+            .ok_or_else(|| io::Error::other("missing nickname ownership"))?;
+        if user.nick == nick {
+            return Ok(None);
+        }
+        if new_key != self.key && state.users.contains_key(&new_key) {
+            state.reply(&self.key, b"433", &[raw, b"Nickname is already in use"]);
+            return Ok(None);
+        }
+        let mask = prefix(&user.nick);
+        let line = encode_server_line(Some(mask.as_bytes()), b"NICK", &[raw])
+            .map_err(|_| io::Error::other("invalid nickname output"))?;
+        if user.channels.iter().any(|channel_key| {
+            !state
+                .channels
+                .get(channel_key)
+                .is_some_and(|channel| channel.members.contains(&self.key))
+        }) {
+            return Err(io::Error::other("missing channel membership"));
+        }
+        let mut recipients = BTreeSet::from([new_key.clone()]);
+        let mut user = state
+            .users
+            .remove(&self.key)
+            .ok_or_else(|| io::Error::other("missing nickname ownership"))?;
+        for channel_key in &user.channels {
+            let channel = state
+                .channels
+                .get_mut(channel_key)
+                .ok_or_else(|| io::Error::other("missing channel membership"))?;
+            channel.members.remove(&self.key);
+            channel.members.insert(new_key.clone());
+            recipients.extend(channel.members.iter().cloned());
+        }
+        user.nick = nick.to_owned();
+        state.users.insert(new_key.clone(), user);
+        self.key = new_key;
+        state.fanout(&recipients, None, &line);
+        Ok(Some(nick.to_owned()))
     }
 
     pub(crate) fn dispatch(&self, message: &Message<'_>) -> io::Result<bool> {
@@ -96,6 +161,10 @@ impl NickLease {
             state.topic(&self.key, args);
         } else if message.is_command(b"NAMES") {
             state.names(&self.key, args);
+        } else if message.is_command(b"AWAY") {
+            state.away(&self.key, args);
+        } else if message.is_command(b"WHOIS") {
+            state.whois(&self.key, args);
         } else if message.is_command(b"MODE") {
             state.mode(&self.key, args);
         } else if message.is_command(b"PRIVMSG") {
@@ -338,6 +407,64 @@ impl ChatState {
         }
     }
 
+    fn away(&mut self, key: &str, args: &[&[u8]]) {
+        if args.len() > 1 {
+            self.reply(key, b"461", &[b"AWAY", b"Invalid parameters"]);
+            return;
+        }
+        let reason = args.first().copied().filter(|reason| !reason.is_empty());
+        if reason.is_some_and(|reason| reason.len() > MAX_AWAY_LEN) {
+            self.reply(key, b"417", &[b"Away message too long"]);
+            return;
+        }
+        if let Some(user) = self.users.get_mut(key) {
+            user.away = reason.map(<[u8]>::to_vec);
+        }
+        if reason.is_some() {
+            self.reply(key, b"306", &[b"You have been marked as being away"]);
+        } else {
+            self.reply(key, b"305", &[b"You are no longer marked as being away"]);
+        }
+    }
+
+    fn whois(&self, key: &str, args: &[&[u8]]) {
+        let Some(&raw) = args.first().filter(|nick| !nick.is_empty()) else {
+            self.reply(key, b"431", &[b"No nickname given"]);
+            return;
+        };
+        if args.len() != 1 {
+            self.reply(key, b"461", &[b"WHOIS", b"Invalid parameters"]);
+            return;
+        }
+        let target = std::str::from_utf8(raw)
+            .ok()
+            .filter(|nick| valid_nick(nick.as_bytes()))
+            .and_then(|nick| self.users.get(&fold_nick(nick)));
+        let Some(target) = target else {
+            self.reply(key, b"401", &[safe_target(raw), b"No such nick"]);
+            self.reply(key, b"318", &[safe_target(raw), b"End of WHOIS list"]);
+            return;
+        };
+        let nick = target.nick.as_bytes();
+        self.reply(
+            key,
+            b"311",
+            &[nick, b"guest", b"irc.local", b"*", b"IRC user"],
+        );
+        self.reply(key, b"312", &[nick, b"irc.local", b"IRC server"]);
+        if let Some(requester) = self.users.get(key) {
+            for channel_key in requester.channels.intersection(&target.channels) {
+                if let Some(channel) = self.channels.get(channel_key) {
+                    self.reply(key, b"319", &[nick, channel.name.as_bytes()]);
+                }
+            }
+        }
+        if let Some(reason) = &target.away {
+            self.reply(key, b"301", &[nick, reason]);
+        }
+        self.reply(key, b"318", &[nick, b"End of WHOIS list"]);
+    }
+
     fn mode(&self, key: &str, args: &[&[u8]]) {
         let Some(&raw) = args.first() else {
             self.reply(key, b"461", &[b"MODE", b"Not enough parameters"]);
@@ -450,7 +577,12 @@ impl ChatState {
                 command,
                 &[recipient.nick.as_bytes(), body],
             ) {
-                Ok(line) => recipient.enqueue(&line),
+                Ok(line) => {
+                    recipient.enqueue(&line);
+                    if !notice && let Some(reason) = &recipient.away {
+                        self.reply(key, b"301", &[recipient.nick.as_bytes(), reason]);
+                    }
+                }
                 Err(_) => reject(b"417", &[b"Input line too long"]),
             }
         }
@@ -507,6 +639,7 @@ mod tests {
         let slow = User {
             nick: "slow".into(),
             channels: BTreeSet::new(),
+            away: None,
             out,
             closed: closed.clone(),
         };
@@ -537,6 +670,7 @@ mod tests {
                 User {
                     nick: nick.clone(),
                     channels: channel_keys.clone(),
+                    away: None,
                     out: out.clone(),
                     closed: closed.clone(),
                 },

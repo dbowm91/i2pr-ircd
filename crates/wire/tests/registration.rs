@@ -1,6 +1,6 @@
 use i2pr_ircd_wire::{
-    Action, Direction, Registration, RegistrationError, RegistrationOutcome, Reply, Session,
-    WireError, parse_line,
+    Action, Direction, NicknameCommitError, Registration, RegistrationError, RegistrationOutcome,
+    Reply, Session, WireError, parse_line,
 };
 
 fn step(session: &mut Session, line: &[u8]) -> Action {
@@ -254,5 +254,41 @@ fn oversized_pong_is_never_truncated_or_rendered_as_multiple_frames() {
             .unwrap()
             .as_slice(),
         b":logical.example 417 * :Input line was too long\r\n"
+    );
+}
+
+#[test]
+fn registered_display_nickname_changes_only_after_host_commit() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.commit_nickname("Other"),
+        Err(NicknameCommitError::NotRegistered)
+    );
+    step(&mut session, b"NICK Original\r\n");
+    let request = intent(step(&mut session, b"USER u 0 * :real\r\n"));
+    assert_eq!(
+        session.commit_nickname("Other"),
+        Err(NicknameCommitError::NotRegistered)
+    );
+    assert!(matches!(
+        session.resolve_registration(request.attempt(), true),
+        Ok(RegistrationOutcome::Accepted)
+    ));
+    assert!(matches!(
+        step(&mut session, b"NICK Other\r\n"),
+        Action::Dispatch
+    ));
+    assert_eq!(session.nickname(), Some("Original"));
+    assert_eq!(
+        session.commit_nickname("1invalid"),
+        Err(NicknameCommitError::InvalidNickname)
+    );
+    assert_eq!(session.nickname(), Some("Original"));
+    session.commit_nickname("Other").unwrap();
+    assert_eq!(session.nickname(), Some("Other"));
+    assert!(matches!(step(&mut session, b"QUIT\r\n"), Action::Close));
+    assert_eq!(
+        session.commit_nickname("New"),
+        Err(NicknameCommitError::NotRegistered)
     );
 }
