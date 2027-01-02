@@ -64,6 +64,37 @@ associated with the session. Missing/malformed key or mismatch must fail
 closed, not silently create a different identity. Private key material must
 not enter logs, IRC messages, command-line arguments or general configuration
 exports. The transient library listener is not a deployment configuration for
-stable public I2P service; reusable keys, router authentication/keepalive and
-reconnect policy remain separate. No service credentials or actual public
+stable public I2P service; explicit imported identity is described below,
+while key persistence, router authentication/keepalive and reconnect policy
+remain separate. No service credentials or actual public
 router operation are qualified by the local mock.
+
+### Explicit imported stable identity
+
+The separate `SamListener::start_stable(config, &key)` accepts a
+`StableDestinationKey::import(owned_base64_bytes)` from a trusted host owner.
+It is an opaque, nonserializable, nonclonable in-memory private key with
+redacted debug output and zeroizing owned secret buffers. The accepted format
+is deliberately narrow: canonical I2P Base64 of the online private key file
+with signing type 7 and crypto type 0, exactly 391 bytes of Destination
+(including the four-byte key certificate), the 256-byte private field, and a
+nonzero 32-byte signing private key. The complete supplied bytes are preserved.
+Public-only, offline-signature and other key profiles (including unqualified
+PQC types) are refused rather than guessed.
+
+Following [SAM V3](https://www.i2p.net/en/docs/api/samv3/) and
+[Common Structures](https://www.i2p.net/en/docs/specs/common-structures/),
+the stable request sends the imported private Destination without a transient
+signature option. The listener requires the successful status echo to match
+its public Destination digest and a separate NAME=ME lookup to report the
+same concrete public identity before accepting guests. This is structural
+validation and confirmation from the explicitly trusted router, not local
+cryptographic proof of possession or router authentication.
+
+No automatic generation, fallback or rotation is available on this API; an
+operator may explicitly restart with the same key. No private-key file,
+generation, OS keystore, secret export or CLI persistence is provided.
+Protected per-owner key custody, exclusive filesystem ownership and
+atomic creation/import, and router authentication/keepalive interoperability
+remain deployment prerequisites. Zeroizing owned Rust buffers is not a
+guarantee about caller copies, OS memory, swaps or crash dumps.

@@ -14,7 +14,7 @@ use std::{
 use ircd_network::{
     client_admission::{Limits as AdmissionLimits, Refusal},
     i2p::StreamError,
-    sam_ingress::{IngressError, StockSamIngress},
+    sam_ingress::{IngressError, StableDestinationKey, StockSamIngress},
 };
 
 use super::{Limits, POLL, SamGuestDispatcher};
@@ -36,7 +36,7 @@ pub enum SamListenerError {
     Worker,
 }
 
-/// Explicitly constructed, transient SAM guest listener. No CLI or direct
+/// Explicitly constructed SAM guest listener. No CLI or direct
 /// TCP ingress is selected by this API; the configured local bridge must be
 /// trusted by the caller.
 pub struct SamListener {
@@ -46,6 +46,22 @@ pub struct SamListener {
 
 impl SamListener {
     pub fn start_transient(config: SamListenerConfig) -> Result<Self, SamListenerError> {
+        Self::start(config, None)
+    }
+
+    /// Starts one explicitly imported stable Destination, without generation
+    /// or transient fallback. The caller retains protected key custody.
+    pub fn start_stable(
+        config: SamListenerConfig,
+        key: &StableDestinationKey,
+    ) -> Result<Self, SamListenerError> {
+        Self::start(config, Some(key))
+    }
+
+    fn start(
+        config: SamListenerConfig,
+        stable: Option<&StableDestinationKey>,
+    ) -> Result<Self, SamListenerError> {
         let guest_limits = config
             .guest_limits
             .validate()
@@ -56,13 +72,23 @@ impl SamListener {
             return Err(SamListenerError::Invalid);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let ingress = StockSamIngress::open(
-            config.trusted_endpoint,
-            &config.session_id,
-            config.admission_limits,
-            stop.clone(),
-            config.startup_timeout,
-        )
+        let ingress = match stable {
+            Some(key) => StockSamIngress::open_stable(
+                config.trusted_endpoint,
+                &config.session_id,
+                config.admission_limits,
+                stop.clone(),
+                config.startup_timeout,
+                key,
+            ),
+            None => StockSamIngress::open(
+                config.trusted_endpoint,
+                &config.session_id,
+                config.admission_limits,
+                stop.clone(),
+                config.startup_timeout,
+            ),
+        }
         .map_err(SamListenerError::Ingress)?;
         let dispatcher = Arc::new(
             SamGuestDispatcher::new(&ingress, guest_limits)
